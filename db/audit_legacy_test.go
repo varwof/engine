@@ -32,6 +32,10 @@ func TestVerifyAuditChainLegacyThenNew(t *testing.T) {
 	if n != 3 {
 		t.Fatalf("entries = %d, want 3", n)
 	}
+	id, ts, hash, count, err := d.AuditChainHead()
+	if err != nil || id != 3 || ts == "" || hash == "" || count != 3 {
+		t.Fatalf("AuditChainHead = %d %q %q %d err=%v", id, ts, hash, count, err)
+	}
 	// Tampering with a legacy row must still be detected.
 	if _, err := d.Exec("UPDATE audit_log SET detail='tampered' WHERE id=1"); err != nil {
 		t.Fatal(err)

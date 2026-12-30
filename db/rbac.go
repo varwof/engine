@@ -390,16 +390,23 @@ func (d *DB) GetAllAuditEntries() ([]AuditEntry, error) {
 }
 
 // VerifyAuditChain recomputes the Merkle hash chain over all audit entries
-// and returns the number of verified entries. Any tampering (missing entry,
-// altered username/action/detail, or broken prev_hash link) yields an error
-// naming the offending entry ID. Empty audit log is not an error.
+// and returns the number of verified entries. It streams rows instead of
+// loading the whole audit table into memory. Any tampering (missing entry,
+// altered fields, or broken prev_hash link) yields an error naming the
+// offending entry ID. Empty audit log is not an error.
 func (d *DB) VerifyAuditChain() (int, error) {
-	entries, err := d.GetAllAuditEntries()
+	rows, err := d.Query("SELECT id, timestamp, username, remote_addr, method, path, action, detail, entry_hash, prev_hash FROM audit_log ORDER BY id ASC")
 	if err != nil {
 		return 0, fmt.Errorf("get audit entries: %w", err)
 	}
+	defer rows.Close()
 	var prevHash string
-	for _, e := range entries {
+	count := 0
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.Timestamp, &e.Username, &e.RemoteAddr, &e.Method, &e.Path, &e.Action, &e.Detail, &e.EntryHash, &e.PrevHash); err != nil {
+			return 0, err
+		}
 		expected := HashAuditEntry(prevHash, e.Timestamp, e.Username, e.RemoteAddr, e.Method, e.Path, e.Action, e.Detail)
 		if e.EntryHash != expected {
 			legacy := hashAuditEntryLegacy(prevHash, e.Timestamp, e.Username, e.Action, e.Detail)
@@ -411,8 +418,29 @@ func (d *DB) VerifyAuditChain() (int, error) {
 			return 0, fmt.Errorf("audit chain broken at entry %d: prev_hash mismatch", e.ID)
 		}
 		prevHash = e.EntryHash
+		count++
 	}
-	return len(entries), nil
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// AuditChainHead returns the latest audit entry id, timestamp, entry hash and
+// the total entry count. It is used for external anchoring / export without
+// reading the full chain.
+func (d *DB) AuditChainHead() (id int, timestamp, hash string, count int, err error) {
+	if err = d.QueryRow("SELECT COUNT(*) FROM audit_log").Scan(&count); err != nil {
+		return 0, "", "", 0, err
+	}
+	if count == 0 {
+		return 0, "", "", 0, nil
+	}
+	err = d.QueryRow("SELECT id, timestamp, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").Scan(&id, &timestamp, &hash)
+	if err != nil {
+		return 0, "", "", 0, err
+	}
+	return id, timestamp, hash, count, nil
 }
 
 func (d *DB) QueryAudit(limit, offset int) ([]AuditEntry, error) {
