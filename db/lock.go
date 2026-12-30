@@ -121,6 +121,7 @@ const (
 	LockKeyCertSerial  int64 = 3 // Certificate serial number allocation
 	LockKeyCRLRenew    int64 = 4 // CRL auto-renewal
 	LockKeyServe       int64 = 5 // Single active full/API server per database
+	LockKeyAudit       int64 = 6 // Audit hash-chain append
 )
 
 // NewDistLock creates the appropriate lock implementation for the database.

@@ -4,6 +4,7 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -317,8 +318,16 @@ func (d *DB) ListAllTokenHashesPage(limit, offset int) ([]TokenHashRow, error) {
 }
 
 func (d *DB) LogAudit(username, remoteAddr, method, path, action, detail string) error {
-	// Serialize the read-tail-then-insert sequence. Without this lock two
-	// concurrent requests can observe the same prev_hash and fork the chain.
+	// Serialize the read-tail-then-insert sequence across processes sharing
+	// the database (SQLite file lock / PG advisory lock / MySQL GET_LOCK), then
+	// also within this process.
+	d.auditLockOnce.Do(func() { d.auditLock = d.NewDistLock() })
+	if d.auditLock != nil {
+		if err := d.auditLock.Lock(context.Background(), LockKeyAudit); err != nil {
+			return fmt.Errorf("audit chain lock: %w", err)
+		}
+		defer func() { _ = d.auditLock.Unlock(LockKeyAudit) }()
+	}
 	d.auditMu.Lock()
 	defer d.auditMu.Unlock()
 

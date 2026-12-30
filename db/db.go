@@ -39,6 +39,9 @@ type DB struct {
 	// auditMu serializes audit append (read tail hash + insert) within this
 	// process so concurrent requests cannot fork the Merkle chain.
 	auditMu sync.Mutex
+	// auditLock coordinates audit append across processes sharing the DB.
+	auditLockOnce sync.Once
+	auditLock     DistLock
 }
 
 // SetAtRestKey configures the AES-256 key used to encrypt ACME tokens at rest.
