@@ -7,6 +7,17 @@ import (
 	"testing"
 )
 
+func TestVerifyAuditChainSnapshotEmpty(t *testing.T) {
+	d := newTestDB(t)
+	snap, err := d.VerifyAuditChainSnapshot()
+	if err != nil {
+		t.Fatalf("snapshot empty: %v", err)
+	}
+	if snap.ID != 0 || snap.Timestamp != "" || snap.Hash != "" || snap.Count != 0 {
+		t.Fatalf("unexpected empty snapshot: %+v", snap)
+	}
+}
+
 func TestVerifyAuditChainLegacyThenNew(t *testing.T) {
 	d := newTestDB(t)
 	// Insert two legacy rows using the 5-field hash format.
@@ -36,11 +47,18 @@ func TestVerifyAuditChainLegacyThenNew(t *testing.T) {
 	if err != nil || id != 3 || ts == "" || hash == "" || count != 3 {
 		t.Fatalf("AuditChainHead = %d %q %q %d err=%v", id, ts, hash, count, err)
 	}
+	snap, err := d.VerifyAuditChainSnapshot()
+	if err != nil || snap.ID != 3 || snap.Timestamp != ts || snap.Hash != hash || snap.Count != 3 {
+		t.Fatalf("VerifyAuditChainSnapshot = %+v err=%v", snap, err)
+	}
 	// Tampering with a legacy row must still be detected.
 	if _, err := d.Exec("UPDATE audit_log SET detail='tampered' WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.VerifyAuditChain(); err == nil {
 		t.Fatal("tampered legacy audit row accepted")
+	}
+	if _, err := d.VerifyAuditChainSnapshot(); err == nil {
+		t.Fatal("tampered legacy audit row accepted by snapshot")
 	}
 }

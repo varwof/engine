@@ -389,41 +389,64 @@ func (d *DB) GetAllAuditEntries() ([]AuditEntry, error) {
 	return entries, rows.Err()
 }
 
+// AuditChainSnapshot is the verified tail of the audit hash chain.
+type AuditChainSnapshot struct {
+	ID        int
+	Timestamp string
+	Hash      string
+	Count     int
+}
+
 // VerifyAuditChain recomputes the Merkle hash chain over all audit entries
 // and returns the number of verified entries. It streams rows instead of
 // loading the whole audit table into memory. Any tampering (missing entry,
 // altered fields, or broken prev_hash link) yields an error naming the
 // offending entry ID. Empty audit log is not an error.
 func (d *DB) VerifyAuditChain() (int, error) {
+	snap, err := d.VerifyAuditChainSnapshot()
+	if err != nil {
+		return 0, err
+	}
+	return snap.Count, nil
+}
+
+// VerifyAuditChainSnapshot verifies the full audit chain in one streaming
+// pass and returns the verified tail entry together with the entry count.
+// Anchoring uses this so the exported head is guaranteed to be the head that
+// was actually covered by the verification pass.
+func (d *DB) VerifyAuditChainSnapshot() (*AuditChainSnapshot, error) {
 	rows, err := d.Query("SELECT id, timestamp, username, remote_addr, method, path, action, detail, entry_hash, prev_hash FROM audit_log ORDER BY id ASC")
 	if err != nil {
-		return 0, fmt.Errorf("get audit entries: %w", err)
+		return nil, fmt.Errorf("get audit entries: %w", err)
 	}
 	defer rows.Close()
 	var prevHash string
-	count := 0
+	snap := &AuditChainSnapshot{}
 	for rows.Next() {
 		var e AuditEntry
 		if err := rows.Scan(&e.ID, &e.Timestamp, &e.Username, &e.RemoteAddr, &e.Method, &e.Path, &e.Action, &e.Detail, &e.EntryHash, &e.PrevHash); err != nil {
-			return 0, err
+			return nil, err
 		}
 		expected := HashAuditEntry(prevHash, e.Timestamp, e.Username, e.RemoteAddr, e.Method, e.Path, e.Action, e.Detail)
 		if e.EntryHash != expected {
 			legacy := hashAuditEntryLegacy(prevHash, e.Timestamp, e.Username, e.Action, e.Detail)
 			if e.EntryHash != legacy {
-				return 0, fmt.Errorf("audit chain broken at entry %d: hash mismatch", e.ID)
+				return nil, fmt.Errorf("audit chain broken at entry %d: hash mismatch", e.ID)
 			}
 		}
 		if e.PrevHash != prevHash {
-			return 0, fmt.Errorf("audit chain broken at entry %d: prev_hash mismatch", e.ID)
+			return nil, fmt.Errorf("audit chain broken at entry %d: prev_hash mismatch", e.ID)
 		}
 		prevHash = e.EntryHash
-		count++
+		snap.ID = e.ID
+		snap.Timestamp = e.Timestamp
+		snap.Hash = e.EntryHash
+		snap.Count++
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return count, nil
+	return snap, nil
 }
 
 // AuditChainHead returns the latest audit entry id, timestamp, entry hash and
