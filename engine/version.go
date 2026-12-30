@@ -9,12 +9,14 @@ import (
 	"strings"
 )
 
+const defaultVersion = "0.3.0"
+
 // Version is the package version.
 //
 // When built from a tagged git checkout it resolves from module build info
-// (e.g. v0.1.0); otherwise it falls back to the compile-time default below.
+// (e.g. v0.3.0); otherwise it falls back to the compile-time default below.
 // It can be overridden via -ldflags -X github.com/varwof/engine/engine.Version=x.y.z.
-var Version = "0.1.0"
+var Version = defaultVersion
 
 // Commit is the short VCS revision the binary was built from.
 // Populated automatically from module build info, or overridden via
@@ -26,7 +28,7 @@ func init() {
 	if !ok {
 		return
 	}
-	if bi.Main.Version != "" && bi.Main.Version != "(devel)" && Version == "0.1.0" {
+	if bi.Main.Version != "" && bi.Main.Version != "(devel)" && Version == defaultVersion {
 		Version = strings.TrimPrefix(bi.Main.Version, "v")
 	}
 	for _, s := range bi.Settings {
