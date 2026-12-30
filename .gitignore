@@ -1,5 +1,6 @@
 # Test artifacts
 *.test
+varwof-core.lock.*
 *.db
 *.db-wal
 *.db-shm
