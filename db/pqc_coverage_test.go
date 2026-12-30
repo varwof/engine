@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -70,6 +71,18 @@ func TestPQCHelperBranches(t *testing.T) {
 	}
 	if got := certSignatureAlgoV12(&x509.Certificate{Raw: der}); got == "" {
 		t.Fatal("classical outer algorithm OID not returned")
+	}
+}
+
+func TestSQLiteSynchronousOption(t *testing.T) {
+	if got := (SQLiteDialect{}).OpenSuffix(); !strings.Contains(got, "synchronous(NORMAL)") {
+		t.Fatalf("default suffix = %s", got)
+	}
+	if got := (SQLiteDialect{Synchronous: "FULL"}).OpenSuffix(); !strings.Contains(got, "synchronous(FULL)") {
+		t.Fatalf("FULL suffix = %s", got)
+	}
+	if got := (SQLiteDialect{Synchronous: "bogus"}).OpenSuffix(); !strings.Contains(got, "synchronous(NORMAL)") {
+		t.Fatalf("invalid suffix = %s", got)
 	}
 }
 

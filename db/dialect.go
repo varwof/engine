@@ -3,7 +3,10 @@
 
 package db
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Dialect abstracts SQL differences between SQLite, PostgreSQL, and MySQL.
 type Dialect interface {
@@ -47,8 +50,12 @@ type Dialect interface {
 	SupportsColumnDrop() bool
 }
 
-// SQLiteDialect implements Dialect for modernc.org/sqlite.
-type SQLiteDialect struct{}
+// SQLiteDialect implements Dialect for modernc.org/sqlite. Synchronous
+// optionally overrides SQLite's synchronous pragma ("NORMAL" default, "FULL",
+// "OFF", "EXTRA").
+type SQLiteDialect struct {
+	Synchronous string
+}
 
 func (SQLiteDialect) DriverName() string { return "sqlite" }
 func (SQLiteDialect) DSN() string        { return "" }
@@ -64,12 +71,18 @@ func (SQLiteDialect) DSN() string        { return "" }
 // frequent disk misses during B-tree index traversal on a 700MB database,
 // causing throughput to drop sharply as the database grows). SQLite PRAGMA
 // parameters are embedded as multiple ?_pragma= groups connected by &.
-func (SQLiteDialect) OpenSuffix() string {
+func (d SQLiteDialect) OpenSuffix() string {
 	// _pragma=foreign_keys(1) is applied by the driver on EVERY new connection,
 	// so referential integrity is enforced on all pooled connections — not just
 	// the single connection that runs the db.Exec(SQLiteDialect.EnableFKs()) in
 	// OpenWithDialect. (SQLite foreign_keys is a per-connection setting.)
-	return "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=foreign_keys(1)"
+	mode := strings.ToUpper(strings.TrimSpace(d.Synchronous))
+	switch mode {
+	case "NORMAL", "FULL", "OFF", "EXTRA":
+	default:
+		mode = "NORMAL"
+	}
+	return "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(" + mode + ")&_pragma=cache_size(-65536)&_pragma=foreign_keys(1)"
 }
 func (SQLiteDialect) AutoIncrement() string    { return "INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT" }
 func (SQLiteDialect) BlobType() string         { return "BLOB" }
