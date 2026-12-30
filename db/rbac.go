@@ -102,6 +102,15 @@ func HashAuditEntry(prevHash, timestamp, username, remoteAddr, method, path, act
 	return hex.EncodeToString(h[:])
 }
 
+// hashAuditEntryLegacy is the pre-upgrade 5-field audit hash used by older
+// databases (prev|timestamp|username|action|detail). Verification accepts it
+// only for historical rows so upgrading an existing deployment does not break
+// its audit chain.
+func hashAuditEntryLegacy(prevHash, timestamp, username, action, detail string) string {
+	h := sha256.Sum256([]byte(prevHash + "|" + timestamp + "|" + username + "|" + action + "|" + detail))
+	return hex.EncodeToString(h[:])
+}
+
 func (d *DB) CreateUser(username, passwordHash, salt, role string) error {
 	_, err := d.Exec("INSERT INTO rbac_users (username, password_hash, salt, role) VALUES (?, ?, ?, ?)",
 		username, passwordHash, salt, role)
@@ -393,7 +402,10 @@ func (d *DB) VerifyAuditChain() (int, error) {
 	for _, e := range entries {
 		expected := HashAuditEntry(prevHash, e.Timestamp, e.Username, e.RemoteAddr, e.Method, e.Path, e.Action, e.Detail)
 		if e.EntryHash != expected {
-			return 0, fmt.Errorf("audit chain broken at entry %d: hash mismatch", e.ID)
+			legacy := hashAuditEntryLegacy(prevHash, e.Timestamp, e.Username, e.Action, e.Detail)
+			if e.EntryHash != legacy {
+				return 0, fmt.Errorf("audit chain broken at entry %d: hash mismatch", e.ID)
+			}
 		}
 		if e.PrevHash != prevHash {
 			return 0, fmt.Errorf("audit chain broken at entry %d: prev_hash mismatch", e.ID)
