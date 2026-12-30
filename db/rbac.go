@@ -317,6 +317,11 @@ func (d *DB) ListAllTokenHashesPage(limit, offset int) ([]TokenHashRow, error) {
 }
 
 func (d *DB) LogAudit(username, remoteAddr, method, path, action, detail string) error {
+	// Serialize the read-tail-then-insert sequence. Without this lock two
+	// concurrent requests can observe the same prev_hash and fork the chain.
+	d.auditMu.Lock()
+	defer d.auditMu.Unlock()
+
 	maskedUser, maskedIP, err := d.MaskAuditFields(username, remoteAddr)
 	if err != nil {
 		// Fail closed: never store plaintext identity when masking is enabled.

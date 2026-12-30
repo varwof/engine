@@ -472,9 +472,9 @@ func TestPGDSNBuilder(t *testing.T) {
 		!strings.Contains(dsn, "sslmode=require") {
 		t.Fatalf("dsn: %s", dsn)
 	}
-	// No SSLMode → disable
+	// No SSLMode → require (secure default)
 	dsn = p.DSNOld(&PGConfig{Host: "h", Port: 1, User: "u", DBName: "d"})
-	if !strings.Contains(dsn, "sslmode=disable") {
+	if !strings.Contains(dsn, "sslmode=require") {
 		t.Fatalf("dsn default ssl: %s", dsn)
 	}
 	// Existing DSN → return directly
@@ -631,7 +631,7 @@ func TestPgDialectBase(t *testing.T) {
 	if p.DSN() != "" {
 		t.Fatalf("pg base dsn should be empty, got %s", p.DSN())
 	}
-	if p.OpenSuffix() != "?sslmode=disable" {
+	if p.OpenSuffix() != "?sslmode=require" {
 		t.Fatalf("pg suffix: %s", p.OpenSuffix())
 	}
 	if p.VacuumInto("/tmp/x") != "" {
@@ -720,7 +720,7 @@ func TestMigrateRangeForward(t *testing.T) {
 	if err != nil || cur != SchemaVersion() {
 		t.Fatalf("version: %d %v", cur, err)
 	}
-	if err := d.migrateRange(1, SchemaVersion()); err != nil {
+	if err := d.migrateRange(SchemaVersion(), SchemaVersion()); err != nil {
 		t.Fatalf("migrateRange: %v", err)
 	}
 	// aic_extensions table should exist after migration

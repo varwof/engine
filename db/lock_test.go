@@ -73,6 +73,7 @@ func TestDistLockConstants(t *testing.T) {
 		LockKeyMigration:   "Migration",
 		LockKeyCertSerial:  "CertSerial",
 		LockKeyCRLRenew:    "CRLRenew",
+		LockKeyServe:       "Serve",
 	}
 	seen := make(map[int64]bool)
 	for k, name := range keys {

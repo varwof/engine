@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -35,6 +36,9 @@ type DB struct {
 	// secrets (ACME tokens) at rest. It must be supplied from outside the
 	// database (env / KMS). When nil, ACME tokens are stored as before.
 	secretKey []byte
+	// auditMu serializes audit append (read tail hash + insert) within this
+	// process so concurrent requests cannot fork the Merkle chain.
+	auditMu sync.Mutex
 }
 
 // SetAtRestKey configures the AES-256 key used to encrypt ACME tokens at rest.
@@ -302,8 +306,8 @@ func (d *DB) backfillCertsV12() error {
 	}
 
 	for i, cert := range certs {
-		algo, size := pubKeyInfoV12(cert.PublicKey)
-		sigAlgo := cert.SignatureAlgorithm.String()
+		algo, size, _ := certKeyInfoV12(cert)
+		sigAlgo := certSignatureAlgoV12(cert)
 		ski := bytesHexV12(cert.SubjectKeyId)
 		aki := bytesHexV12(cert.AuthorityKeyId)
 		san := formatSANsV12(cert)
@@ -361,7 +365,7 @@ func (d *DB) backfillTrustAnchorsV12() error {
 	}
 
 	for i, cert := range certs {
-		algo, size := pubKeyInfoV12(cert.PublicKey)
+		algo, size, _ := certKeyInfoV12(cert)
 		h := sha1.Sum(cert.Raw)
 		sha1fp := fmt.Sprintf("%x", h)
 		subjO := subjectFirstV12(cert.Subject.Organization)

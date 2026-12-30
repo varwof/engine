@@ -5,6 +5,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -19,17 +20,18 @@ type AICExtension struct {
 	CapabilitiesJSON   string  `json:"capabilities_json"`
 	DelegationAuthJSON *string `json:"delegation_auth_json,omitempty"`
 	AICJSON            string  `json:"aic_json"`
+	PQCMetadataJSON    string  `json:"pqc_metadata_json,omitempty"`
 	CreatedAt          string  `json:"created_at,omitempty"`
 }
 
-const aicColumns = `ca_name, serial_number, agent_id, principal_uid, capabilities_json, delegation_auth_json, aic_json, created_at`
+const aicColumns = `ca_name, serial_number, agent_id, principal_uid, capabilities_json, delegation_auth_json, aic_json, pqc_metadata_json, created_at`
 
 func (d *DB) InsertAICExtension(a *AICExtension) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := d.Exec(d.Rebind(`
-		INSERT INTO aic_extensions (ca_name, serial_number, agent_id, principal_uid, capabilities_json, delegation_auth_json, aic_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
-		a.CAName, a.SerialNumber, a.AgentID, a.PrincipalUID, a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON, now)
+		INSERT INTO aic_extensions (ca_name, serial_number, agent_id, principal_uid, capabilities_json, delegation_auth_json, aic_json, pqc_metadata_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		a.CAName, a.SerialNumber, a.AgentID, a.PrincipalUID, a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON, a.PQCMetadataJSON, now)
 	return err
 }
 
@@ -73,6 +75,88 @@ func (d *DB) ListAICExtensions(caName string, limit, offset int) ([]*AICExtensio
 		results = append(results, a)
 	}
 	return results, rows.Err()
+}
+
+type aicPQCMetadata struct {
+	DASignatureAlgorithm string `json:"da_signature_algorithm"`
+	PQCPolicy            string `json:"pqc_policy"`
+}
+
+func aicMatchesPQC(a *AICExtension, pqcPolicy, daAlg string) bool {
+	if a == nil {
+		return false
+	}
+	if pqcPolicy == "" && daAlg == "" {
+		return true
+	}
+	var meta aicPQCMetadata
+	if strings.TrimSpace(a.PQCMetadataJSON) == "" ||
+		json.Unmarshal([]byte(a.PQCMetadataJSON), &meta) != nil {
+		return false
+	}
+	if pqcPolicy != "" && meta.PQCPolicy != pqcPolicy {
+		return false
+	}
+	if daAlg != "" && meta.DASignatureAlgorithm != daAlg {
+		return false
+	}
+	return true
+}
+
+// ListAICExtensionsFiltered lists AIC extensions with optional PQC metadata
+// filters and returns the full filtered total for pagination.
+func (d *DB) ListAICExtensionsFiltered(caName, pqcPolicy, daAlg string, limit, offset int) ([]*AICExtension, int, error) {
+	if pqcPolicy == "" && daAlg == "" {
+		list, err := d.ListAICExtensions(caName, limit, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+		total, err := d.CountAICExtensions(caName)
+		if err != nil {
+			return nil, 0, err
+		}
+		return list, total, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := `SELECT id, ` + aicColumns + ` FROM aic_extensions`
+	var args []any
+	if caName != "" {
+		query += ` WHERE ca_name = ?`
+		args = append(args, caName)
+	}
+	query += ` ORDER BY created_at DESC`
+	rows, err := d.Query(d.Rebind(query), args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list aic extensions: %w", err)
+	}
+	defer rows.Close()
+	var all []*AICExtension
+	for rows.Next() {
+		a, err := scanAICExtension(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		if aicMatchesPQC(a, pqcPolicy, daAlg) {
+			all = append(all, a)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	total := len(all)
+	if offset >= total {
+		return []*AICExtension{}, total, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return all[offset:end], total, nil
 }
 
 func (d *DB) SearchAICByAgentID(agentID string, limit, offset int) ([]*AICExtension, error) {
@@ -148,9 +232,9 @@ func (d *DB) DeleteAICExtension(caName, serial string) error {
 
 func (d *DB) UpdateAICExtension(a *AICExtension) error {
 	_, err := d.Exec(d.Rebind(`
-		UPDATE aic_extensions SET agent_id=?, principal_uid=?, capabilities_json=?, delegation_auth_json=?, aic_json=?
+		UPDATE aic_extensions SET agent_id=?, principal_uid=?, capabilities_json=?, delegation_auth_json=?, aic_json=?, pqc_metadata_json=?
 		WHERE ca_name=? AND serial_number=?`),
-		a.AgentID, a.PrincipalUID, a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON, a.CAName, a.SerialNumber)
+		a.AgentID, a.PrincipalUID, a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON, a.PQCMetadataJSON, a.CAName, a.SerialNumber)
 	return err
 }
 
@@ -228,12 +312,15 @@ func (d *DB) ListValidAICCertRefs() ([]struct {
 
 func scanAICExtension(row scannable) (*AICExtension, error) {
 	a := &AICExtension{}
-	var daJSON sql.NullString
-	if err := row.Scan(&a.ID, &a.CAName, &a.SerialNumber, &a.AgentID, &a.PrincipalUID, &a.CapabilitiesJSON, &daJSON, &a.AICJSON, &a.CreatedAt); err != nil {
+	var daJSON, pqcJSON sql.NullString
+	if err := row.Scan(&a.ID, &a.CAName, &a.SerialNumber, &a.AgentID, &a.PrincipalUID, &a.CapabilitiesJSON, &daJSON, &a.AICJSON, &pqcJSON, &a.CreatedAt); err != nil {
 		return nil, err
 	}
 	if daJSON.Valid {
 		a.DelegationAuthJSON = &daJSON.String
+	}
+	if pqcJSON.Valid {
+		a.PQCMetadataJSON = pqcJSON.String
 	}
 	return a, nil
 }

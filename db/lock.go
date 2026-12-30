@@ -120,6 +120,7 @@ const (
 	LockKeyMigration   int64 = 2 // Database migration
 	LockKeyCertSerial  int64 = 3 // Certificate serial number allocation
 	LockKeyCRLRenew    int64 = 4 // CRL auto-renewal
+	LockKeyServe       int64 = 5 // Single active full/API server per database
 )
 
 // NewDistLock creates the appropriate lock implementation for the database.

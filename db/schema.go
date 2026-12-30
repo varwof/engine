@@ -4,14 +4,31 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
 
 type migration struct {
-	version int
-	up      string
-	down    string
+	version      int
+	up           string
+	down         string
+	upByDriver   map[string]string
+	downByDriver map[string]string
+}
+
+func (d *DB) migrationSQL(m migration, up bool) string {
+	driver := d.dialect.DriverName()
+	if up {
+		if s, ok := m.upByDriver[driver]; ok {
+			return s
+		}
+		return m.up
+	}
+	if s, ok := m.downByDriver[driver]; ok {
+		return s
+	}
+	return m.down
 }
 
 var migrations = []migration{
@@ -424,6 +441,45 @@ var migrations = []migration{
 	DROP TABLE IF EXISTS ca_meta;
 	`,
 	},
+	{
+		version: 2,
+		up: `
+	ALTER TABLE aic_extensions ADD COLUMN pqc_metadata_json TEXT;
+	`,
+		down: `
+	ALTER TABLE aic_extensions DROP COLUMN pqc_metadata_json;
+	`,
+	},
+	{
+		version: 3,
+		up: `
+	SELECT 1;
+	`,
+		down: ``,
+		upByDriver: map[string]string{
+			"mysql": `ALTER TABLE certificates MODIFY COLUMN key_algo VARCHAR(128);`,
+			"pgx":   `ALTER TABLE certificates ALTER COLUMN key_algo TYPE VARCHAR(128);`,
+		},
+		downByDriver: map[string]string{
+			"mysql": `ALTER TABLE certificates MODIFY COLUMN key_algo VARCHAR(32);`,
+			"pgx":   `ALTER TABLE certificates ALTER COLUMN key_algo TYPE VARCHAR(32);`,
+		},
+	},
+	{
+		version: 4,
+		up: `
+	SELECT 1;
+	`,
+		down: ``,
+		upByDriver: map[string]string{
+			"mysql": `ALTER TABLE trust_anchors MODIFY COLUMN key_algo VARCHAR(128);`,
+			"pgx":   `ALTER TABLE trust_anchors ALTER COLUMN key_algo TYPE VARCHAR(128);`,
+		},
+		downByDriver: map[string]string{
+			"mysql": `ALTER TABLE trust_anchors MODIFY COLUMN key_algo VARCHAR(32);`,
+			"pgx":   `ALTER TABLE trust_anchors ALTER COLUMN key_algo TYPE VARCHAR(32);`,
+		},
+	},
 }
 
 func SchemaVersion() int {
@@ -443,7 +499,15 @@ func (d *DB) CurrentVersion() (int, error) {
 }
 
 // migrate runs all pending migrations, adapting SQL to the current dialect.
+// A distributed lock prevents two instances sharing one database from running
+// migrations concurrently (which can leave a half-applied schema).
 func (d *DB) migrate() error {
+	lock := d.NewDistLock()
+	if err := lock.Lock(context.Background(), LockKeyMigration); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() { _ = lock.Unlock(LockKeyMigration) }()
+
 	// Ensure _migrations table exists first (v1 creates it, but for PG we need it upfront)
 	if d.dialect.DriverName() == "pgx" {
 		initSQL := `CREATE TABLE IF NOT EXISTS _migrations (
@@ -465,13 +529,39 @@ func (d *DB) migrate() error {
 		if m.version <= current {
 			continue
 		}
-		adapted := d.adaptSQL(m.up)
-		if err := d.execMigrationSQL(adapted); err != nil {
-			return fmt.Errorf("migration v%d: %w", m.version, err)
-		}
+		raw := d.migrationSQL(m, true)
 		recordSQL := strings.ReplaceAll("INSERT INTO _migrations (version, applied_at) VALUES (?, __NOW__)", "__NOW__", d.dialect.NowExpr())
-		if _, err := d.Exec(d.Rebind(recordSQL), m.version); err != nil {
+		if d.dialect.DriverName() == "mysql" {
+			// MySQL DDL implicitly commits; execute statements and record
+			// version as before (the migration lock still prevents races).
+			if strings.TrimSpace(raw) != "" {
+				if err := d.execMigrationSQL(d.adaptSQL(raw)); err != nil {
+					return fmt.Errorf("migration v%d: %w", m.version, err)
+				}
+			}
+			if _, err := d.Exec(d.Rebind(recordSQL), m.version); err != nil {
+				return fmt.Errorf("record migration v%d: %w", m.version, err)
+			}
+			continue
+		}
+		// SQLite/PostgreSQL: apply schema changes and the version record in
+		// one transaction so a crash cannot leave a half-migrated schema.
+		tx, err := d.DB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin migration v%d: %w", m.version, err)
+		}
+		if strings.TrimSpace(raw) != "" {
+			if _, err := tx.Exec(d.adaptSQL(raw)); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration v%d: %w", m.version, err)
+			}
+		}
+		if _, err := tx.Exec(d.Rebind(recordSQL), m.version); err != nil {
+			_ = tx.Rollback()
 			return fmt.Errorf("record migration v%d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration v%d: %w", m.version, err)
 		}
 	}
 
@@ -553,9 +643,12 @@ func (d *DB) MigrateTo(targetVersion int) error {
 		if _, err := d.Exec(d.Rebind("DELETE FROM _migrations WHERE version = ?"), m.version); err != nil {
 			return fmt.Errorf("record rollback v%d: %w", m.version, err)
 		}
-		down := d.adaptSQL(m.down)
-		if _, err := d.Exec(down); err != nil {
-			return fmt.Errorf("rollback migration v%d: %w", m.version, err)
+		rawDown := d.migrationSQL(m, false)
+		if strings.TrimSpace(rawDown) != "" {
+			down := d.adaptSQL(rawDown)
+			if _, err := d.Exec(down); err != nil {
+				return fmt.Errorf("rollback migration v%d: %w", m.version, err)
+			}
 		}
 	}
 	return nil
@@ -570,9 +663,12 @@ func (d *DB) migrateRange(fromVersion, targetVersion int) error {
 		if m.version > targetVersion {
 			break
 		}
-		adapted := d.adaptSQL(m.up)
-		if err := d.execMigrationSQL(adapted); err != nil {
-			return fmt.Errorf("execute migration %d: %w", m.version, err)
+		raw := d.migrationSQL(m, true)
+		if strings.TrimSpace(raw) != "" {
+			adapted := d.adaptSQL(raw)
+			if err := d.execMigrationSQL(adapted); err != nil {
+				return fmt.Errorf("execute migration %d: %w", m.version, err)
+			}
 		}
 		recordSQL := strings.ReplaceAll("INSERT INTO _migrations (version, applied_at) VALUES (?, __NOW__)", "__NOW__", d.dialect.NowExpr())
 		if _, err := d.Exec(d.Rebind(recordSQL), m.version); err != nil {

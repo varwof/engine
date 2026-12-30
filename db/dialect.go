@@ -116,12 +116,12 @@ func (pgDialect) DSNOld(cfg *PGConfig) string {
 	if cfg.SSLMode != "" {
 		dsn += fmt.Sprintf(" sslmode=%s", cfg.SSLMode)
 	} else {
-		dsn += " sslmode=disable"
+		dsn += " sslmode=require"
 	}
 	return dsn
 }
 
-func (pgDialect) OpenSuffix() string { return "?sslmode=disable" } // used as query params
+func (pgDialect) OpenSuffix() string { return "?sslmode=require" } // used as query params
 
 func (pgDialect) AutoIncrement() string { return "SERIAL PRIMARY KEY" }
 func (pgDialect) BlobType() string      { return "BYTEA" }
@@ -275,7 +275,7 @@ func (p *pgDialectWithConfig) DSN() string {
 	if p.cfg.SSLMode != "" {
 		dsn += fmt.Sprintf(" sslmode=%s", p.cfg.SSLMode)
 	} else {
-		dsn += " sslmode=disable"
+		dsn += " sslmode=require"
 	}
 	return dsn
 }
