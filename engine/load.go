@@ -3,32 +3,91 @@
 
 package engine
 
+import (
+	"sync"
+
+	"github.com/varwof/engine/db"
+)
+
 // loadPageSize is the batch size for paginated startup rebuilds (certs and AIC
 // extensions). Paginating caps peak memory during load instead of materializing
 // every row of the full table at once.
 const loadPageSize = 1000
+
+// loadWorkers is the per-page parallelism for certificate-index population.
+// Each CertIndex shard has its own lock, so ingesting a page into the 16
+// shards concurrently reduces startup wall time without changing memory
+// semantics (R7).
+const loadWorkers = 4
+
+// loadProgressEvery logs a startup rebuild progress line every N certs.
+const loadProgressEvery = 100000
+
+// putCertPage populates the sharded certificate index for one backend page.
+// Small pages run inline; larger pages split across loadWorkers goroutines.
+func (e *Engine) putCertPage(certs []*db.CertRecord) {
+	if len(certs) < 256 || loadWorkers <= 1 {
+		for _, c := range certs {
+			e.certIdx.put(c)
+		}
+		return
+	}
+	workers := loadWorkers
+	if workers > len(certs) {
+		workers = len(certs)
+	}
+	chunk := (len(certs) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= len(certs) {
+			break
+		}
+		end := start + chunk
+		if end > len(certs) {
+			end = len(certs)
+		}
+		wg.Add(1)
+		go func(part []*db.CertRecord) {
+			defer wg.Done()
+			for _, c := range part {
+				e.certIdx.put(c)
+			}
+		}(certs[start:end])
+	}
+	wg.Wait()
+}
 
 // load performs a full in-memory rebuild from the backend database. Memory is
 // authoritative after this returns; any later drift converges through idempotent
 // backend writes or a future restart.
 func (e *Engine) load() error {
 	offset := 0
+	nextProgress := loadProgressEvery
+	var revoked []*db.CertRecord
 	for {
 		certs, err := e.DB().ListAllCertsPage(loadPageSize, offset)
 		if err != nil {
 			return err
 		}
+		e.putCertPage(certs)
 		for _, c := range certs {
-			e.certIdx.put(c)
 			if c.Status == "R" {
-				e.revoked.put(c)
+				revoked = append(revoked, c)
 			}
+		}
+		offset += len(certs)
+		if offset >= nextProgress {
+			e.opts.Logger.Info("engine: rebuild progress", "certs_loaded", offset)
+			nextProgress += loadProgressEvery
 		}
 		if len(certs) < loadPageSize {
 			break
 		}
-		offset += len(certs)
 	}
+	// Build each CA's revoked-CRL window in one sort+insert pass instead of
+	// O(n^2) per-record order-slice insertion at startup.
+	e.revoked.putAll(revoked)
 
 	nonces, err := e.DB().ListNonces()
 	if err != nil {
