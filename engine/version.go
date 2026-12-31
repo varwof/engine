@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const defaultVersion = "0.3.5"
+const defaultVersion = "0.3.6"
 
 // Version is the package version.
 //
