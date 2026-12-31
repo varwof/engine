@@ -33,7 +33,9 @@ var TransferTables = []string{
 	"scep_requests",
 }
 
-// Transfer copies all data from source DB to target DB.
+// TransferTo copies all data from source DB to target DB. Existing target rows
+// and rows already transferred from an earlier run are left untouched
+// (idempotent re-entry).
 // target migrations must already be applied (OpenWithDialect handles this).
 func TransferTo(target *DB, sourceDSN string) error {
 	source, err := Open(sourceDSN)
@@ -79,11 +81,15 @@ func transferTable(src, dst *DB, table string) error {
 	}
 
 	// Build INSERT statement with explicit columns (preserves auto-inc IDs).
+	// INSERT OR IGNORE keeps a re-run idempotent: rows already present in the
+	// target are skipped, and unrelated rows in a non-empty target are preserved.
+	// Exec adapts this prefix to ON CONFLICT DO NOTHING / INSERT IGNORE for
+	// PostgreSQL and MySQL.
 	placeholders := strings.Repeat(",?", len(cols))
 	if len(placeholders) > 0 {
 		placeholders = placeholders[1:]
 	}
-	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
+	insertSQL := fmt.Sprintf("INSERT OR IGNORE INTO %s (%s) VALUES (%s)",
 		table, strings.Join(cols, ","), placeholders)
 
 	var count int

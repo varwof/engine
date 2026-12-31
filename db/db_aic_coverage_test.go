@@ -950,3 +950,61 @@ func TestRevokeCertsBatchDB(t *testing.T) {
 		t.Fatalf("empty batch: n=%d err=%v", n, err)
 	}
 }
+
+// TestTransferToNonEmptyAndIdempotent covers transferring into a non-empty
+// target and re-running the same transfer: unrelated target rows survive,
+// conflicting target rows win, and re-entry is idempotent.
+func TestTransferToNonEmptyAndIdempotent(t *testing.T) {
+	target := newTestDB(t)
+	srcPath := t.TempDir() + "/src.db"
+	src, err := Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	// Target already has the same key (different CN) and an unrelated key.
+	keepTarget := makeTestCert(t, 1000, "target-wins")
+	keepTarget.CAName = "transfer-ca"
+	if err := target.InsertCert(keepTarget); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := makeTestCert(t, 2000, "target-only")
+	unrelated.CAName = "transfer-ca"
+	if err := target.InsertCert(unrelated); err != nil {
+		t.Fatal(err)
+	}
+	// Source has a conflicting key plus a new key.
+	conflict := makeTestCert(t, 1000, "source-loses")
+	conflict.CAName = "transfer-ca"
+	if err := src.InsertCert(conflict); err != nil {
+		t.Fatal(err)
+	}
+	fresh := makeTestCert(t, 1001, "source-only")
+	fresh.CAName = "transfer-ca"
+	if err := src.InsertCert(fresh); err != nil {
+		t.Fatal(err)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := TransferTo(target, srcPath); err != nil {
+			t.Fatalf("TransferTo run %d: %v", attempt+1, err)
+		}
+	}
+	if got, err := target.GetCert("transfer-ca", "3E8"); err != nil || got.CommonName != "target-wins" {
+		t.Fatalf("conflicting target row = %+v err=%v", got, err)
+	}
+	if got, err := target.GetCert("transfer-ca", "3E9"); err != nil || got.CommonName != "source-only" {
+		t.Fatalf("transferred row = %+v err=%v", got, err)
+	}
+	if got, err := target.GetCert("transfer-ca", "7D0"); err != nil || got.CommonName != "target-only" {
+		t.Fatalf("unrelated target row = %+v err=%v", got, err)
+	}
+	var count int
+	if err := target.QueryRow("SELECT COUNT(*) FROM certificates WHERE ca_name = ?", "transfer-ca").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 {
+		t.Fatalf("certificate rows = %d, want 3 after idempotent re-entry", count)
+	}
+}
