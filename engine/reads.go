@@ -109,19 +109,28 @@ func (e *Engine) GetRevokedCertEntries(caName string) ([]*db.RevokedCertEntry, e
 // entries (full CRL). Pure in-memory traversal, zero SQL.
 func (e *Engine) GetRevokedCertEntriesSince(caName string, since time.Time) ([]*db.RevokedCertEntry, error) {
 	recs := e.revoked.entries(caName)
-	entries := make([]*db.RevokedCertEntry, 0, len(recs))
+	// Build values in one contiguous backing array, then hand out pointers into
+	// it. The previous per-row &db.RevokedCertEntry allocation did one heap
+	// allocation per revoked certificate on every CRL generation pass; this
+	// keeps the conversion to O(1) allocations while preserving the pointer
+	// slice contract and independent entry values.
+	values := make([]db.RevokedCertEntry, 0, len(recs))
 	for _, r := range recs {
 		if !since.IsZero() {
 			if r.RevokedAt == nil || r.RevokedAt.Before(since) {
 				continue
 			}
 		}
-		entries = append(entries, &db.RevokedCertEntry{
+		values = append(values, db.RevokedCertEntry{
 			SerialNumber:   r.SerialNumber,
 			RevokedAt:      r.RevokedAt,
 			RevokeReason:   r.RevokeReason,
 			InvalidityDate: r.InvalidityDate,
 		})
+	}
+	entries := make([]*db.RevokedCertEntry, len(values))
+	for i := range values {
+		entries[i] = &values[i]
 	}
 	return entries, nil
 }

@@ -1025,3 +1025,40 @@ func TestUpsertAICExtensionBatchedAndPersisted(t *testing.T) {
 		t.Fatalf("AIC lookup after batch: %+v err=%v", got, err)
 	}
 }
+
+// TestGetRevokedCertEntriesBatchAllocation pins the contiguous conversion in
+// GetRevokedCertEntries: producing entries for a large CRL must not allocate
+// one heap object per revoked certificate.
+func TestGetRevokedCertEntriesBatchAllocation(t *testing.T) {
+	e := newTestEngine(t)
+	const n = 500
+	now := time.Now().UTC()
+	revokedAt := now.Add(-time.Minute)
+	reason := 1
+	recs := make([]*db.CertRecord, 0, n)
+	for i := 0; i < n; i++ {
+		rec := makeCert(int64(i+1), fmt.Sprintf("revalloc%d.example.com", i), time.Time{})
+		rec.Status = "R"
+		rec.RevokedAt = &revokedAt
+		rec.RevokeReason = &reason
+		recs = append(recs, rec)
+	}
+	e.revoked.putAll(recs)
+	entries, err := e.GetRevokedCertEntries("issuing")
+	if err != nil || len(entries) != n {
+		t.Fatalf("entries=%d err=%v", len(entries), err)
+	}
+	// Warm up and assert entry independence (each points at its own value).
+	if entries[0] == entries[1] {
+		t.Fatal("entries must not alias the same struct")
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		got, err := e.GetRevokedCertEntries("issuing")
+		if err != nil || len(got) != n {
+			t.Fatalf("entries=%d err=%v", len(got), err)
+		}
+	})
+	if allocs > 20 {
+		t.Fatalf("GetRevokedCertEntries allocated %.1f times for %d entries; want batch allocation", allocs, n)
+	}
+}

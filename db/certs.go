@@ -562,7 +562,14 @@ func (d *DB) GetRevokedCertEntriesSince(caName string, since time.Time) ([]*Revo
 }
 
 func scanRevokedEntries(rows *sql.Rows) ([]*RevokedCertEntry, error) {
-	var entries []*RevokedCertEntry
+	// Batch the conversion: scan values (and parsed timestamps) into contiguous
+	// slices, then assign timestamp pointers and entry pointers after the scan.
+	// This avoids one heap allocation per revoked certificate during the
+	// database fallback path as well.
+	values := make([]RevokedCertEntry, 0, 64)
+	revokedIdx := make([]int, 0, 64)
+	invalidityIdx := make([]int, 0, 64)
+	var revokedTimes, invalidityTimes []time.Time
 	for rows.Next() {
 		var e RevokedCertEntry
 		var revokedAtStr *string
@@ -570,23 +577,44 @@ func scanRevokedEntries(rows *sql.Rows) ([]*RevokedCertEntry, error) {
 		if err := rows.Scan(&e.SerialNumber, &revokedAtStr, &e.RevokeReason, &invalidityStr); err != nil {
 			return nil, fmt.Errorf("scan revoked entry: %w", err)
 		}
+		ri, ii := -1, -1
 		if revokedAtStr != nil {
 			t, err := time.Parse(time.RFC3339, *revokedAtStr)
 			if err != nil {
 				return nil, fmt.Errorf("parse revoked_at: %w", err)
 			}
-			e.RevokedAt = &t
+			ri = len(revokedTimes)
+			revokedTimes = append(revokedTimes, t)
 		}
 		if invalidityStr != nil {
 			t, err := time.Parse(time.RFC3339, *invalidityStr)
 			if err != nil {
 				return nil, fmt.Errorf("parse invalidity_date: %w", err)
 			}
-			e.InvalidityDate = &t
+			ii = len(invalidityTimes)
+			invalidityTimes = append(invalidityTimes, t)
 		}
-		entries = append(entries, &e)
+		values = append(values, e)
+		revokedIdx = append(revokedIdx, ri)
+		invalidityIdx = append(invalidityIdx, ii)
 	}
-	return entries, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	entries := make([]*RevokedCertEntry, len(values))
+	for i := range values {
+		if revokedIdx[i] >= 0 {
+			values[i].RevokedAt = &revokedTimes[revokedIdx[i]]
+		}
+		if invalidityIdx[i] >= 0 {
+			values[i].InvalidityDate = &invalidityTimes[invalidityIdx[i]]
+		}
+		entries[i] = &values[i]
+	}
+	return entries, nil
 }
 
 // CertRef is a lightweight reference to a certificate with its DER data.
