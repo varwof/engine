@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mysqlAdminDSN(t *testing.T) string {
@@ -168,6 +169,16 @@ func TestMySQLTransferTo(t *testing.T) {
 	if cnt != 1 {
 		t.Fatalf("certificates count for %s = %d, want 1", rec.SerialNumber, cnt)
 	}
+	// Re-entry into a non-empty target is idempotent (INSERT IGNORE path).
+	if err := TransferTo(target, srcPath); err != nil {
+		t.Fatalf("TransferTo re-entry: %v", err)
+	}
+	if err := target.QueryRow("SELECT COUNT(*) FROM certificates WHERE serial_number = ?", rec.SerialNumber).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("certificates count after re-entry = %d, want 1", cnt)
+	}
 }
 
 // TestMySQLBulkInsert exercises the 999-variable chunked bulk insert path.
@@ -295,5 +306,56 @@ func TestMySQLBulkInsertAICExtensions(t *testing.T) {
 	got, err := d.GetAICExtensionByCert("mysql-aic", fmt.Sprintf("%04X", n-1))
 	if err != nil || got.AgentID != fmt.Sprintf("agent-%d", n-1) || got.DelegationAuthJSON == nil {
 		t.Fatalf("get round-trip: %+v err=%v", got, err)
+	}
+}
+
+// TestMySQLSubCATrustAnchorAICDialect covers InsertSubCA, InsertTrustAnchor and
+// InsertAICExtension / UpdateAICExtension SQL on a real MariaDB dialect.
+func TestMySQLSubCATrustAnchorAICDialect(t *testing.T) {
+	d := freshMySQL(t)
+	now := time.Now().UTC()
+
+	sub := &SubCAMeta{
+		Name: "mysql-sub", ParentCA: "root", CertDER: []byte{0x30, 0x82},
+		KeyEncrypted: []byte{0x01, 0x02}, Subject: "CN=mysql-sub",
+		NotBefore: now.Format(time.RFC3339), NotAfter: now.Add(24 * time.Hour).Format(time.RFC3339),
+		KeyAlgorithm: "ECDSA", Fingerprint: "fp-sub", Status: "active",
+		Protocol: "est", KeyUsage: "digitalSignature", MaxPathLen: 1,
+	}
+	if err := d.InsertSubCA(sub); err != nil {
+		t.Fatalf("InsertSubCA: %v", err)
+	}
+	gotSub, err := d.GetSubCA("mysql-sub")
+	if err != nil || gotSub.ParentCA != "root" || len(gotSub.CertDER) != 2 || len(gotSub.KeyEncrypted) != 2 {
+		t.Fatalf("GetSubCA: %+v err=%v", gotSub, err)
+	}
+
+	ta := &TrustAnchor{
+		Name: "mysql-ta", HashID: "mysql-hash", CertDER: []byte{0x30, 0x82},
+		Subject: "CN=mysql-ta", NotBefore: now, NotAfter: now.Add(10 * 365 * 24 * time.Hour),
+		Issuer: "CN=mysql-ta", Trusted: true, Source: "test",
+		SubjectO: "Org", SubjectC: "CN", KeyAlgo: "ECDSA", KeySize: 256,
+		SHA1Fingerprint: "aa:bb", PathLen: 0,
+	}
+	if err := d.InsertTrustAnchor(ta); err != nil {
+		t.Fatalf("InsertTrustAnchor: %v", err)
+	}
+	gotTA, err := d.GetTrustAnchor("mysql-hash")
+	if err != nil || gotTA.Name != "mysql-ta" || !gotTA.Trusted || gotTA.KeyAlgo != "ECDSA" {
+		t.Fatalf("GetTrustAnchor: %+v err=%v", gotTA, err)
+	}
+
+	a := makeAICExtension(t, "mysql-aic", "0001", "agent-1")
+	if err := d.InsertAICExtension(a); err != nil {
+		t.Fatalf("InsertAICExtension: %v", err)
+	}
+	a.AgentID = "agent-updated"
+	a.PQCMetadataJSON = `{"pqc_policy":"pqc-required"}`
+	if err := d.UpdateAICExtension(a); err != nil {
+		t.Fatalf("UpdateAICExtension: %v", err)
+	}
+	gotAIC, err := d.GetAICExtensionByCert("mysql-aic", "0001")
+	if err != nil || gotAIC.AgentID != "agent-updated" || gotAIC.PQCMetadataJSON == "" {
+		t.Fatalf("GetAICExtensionByCert: %+v err=%v", gotAIC, err)
 	}
 }

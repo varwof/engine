@@ -305,3 +305,97 @@ func TestRecordBufferFlushByMaxLatency(t *testing.T) {
 		t.Fatalf("expected 10 persisted via maxLatency flush, got %d", n)
 	}
 }
+
+// TestRecordBufferAddAfterIsFullRace deterministically constructs the window
+// where a caller observes IsFull()==false but another producer fills the last
+// slot before the caller's Add() runs: Add must reject the item, leave pending
+// unchanged, and preserve the already-buffered record.
+func TestRecordBufferAddAfterIsFullRace(t *testing.T) {
+	d := testDB(t)
+	rb, err := NewRecordBuffer(func() *db.DB { return d }, 1<<30, 1, time.Hour, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Stop()
+
+	if rb.IsFull() {
+		t.Fatal("fresh buffer must not be full")
+	}
+	// Producer B wins the race and fills the only slot after A's IsFull check.
+	filler := rec("00000000000000000000000000000000000000F1", "filler")
+	rb.mu.Lock()
+	rb.records = append(rb.records, CertItem(filler))
+	rb.pending.Add(1)
+	rb.mu.Unlock()
+
+	if !rb.IsFull() {
+		t.Fatal("buffer must be full after the concurrent fill")
+	}
+	loser := rec("00000000000000000000000000000000000000F2", "loser")
+	if rb.Add(loser) {
+		t.Fatal("Add must reject the item when the concurrent fill took the last slot")
+	}
+	if got := rb.Pending(); got != 1 {
+		t.Fatalf("pending = %d, want 1 (rejected Add must not change pending)", got)
+	}
+	if err := rb.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if n, _ := d.CountCertsByCA("test", ""); n != 1 {
+		t.Fatalf("persisted certs = %d, want 1 (only the filler)", n)
+	}
+	if _, err := d.GetCert("test", filler.SerialNumber); err != nil {
+		t.Fatalf("filler record missing from backend: %v", err)
+	}
+}
+
+// TestRecordBufferIsFullAddConcurrentNoLoss hammers the IsFull→Add sequence
+// from many goroutines, asserting every accepted record is persisted exactly
+// once and rejected records are not silently counted.
+func TestRecordBufferIsFullAddConcurrentNoLoss(t *testing.T) {
+	d := testDB(t)
+	rb, err := NewRecordBuffer(func() *db.DB { return d }, 1<<30, 16, time.Hour, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Stop()
+
+	const goroutines = 64
+	const perG = 8
+	accepted := make(chan string, goroutines*perG)
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < perG; i++ {
+				serial := fmt.Sprintf("%040X", g*perG+i+1)
+				if rb.IsFull() {
+					continue
+				}
+				r := rec(serial, fmt.Sprintf("race-%d-%d", g, i))
+				if rb.Add(r) {
+					accepted <- serial
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(accepted)
+	if err := rb.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	seen := map[string]bool{}
+	for serial := range accepted {
+		if seen[serial] {
+			t.Fatalf("serial %s accepted twice", serial)
+		}
+		seen[serial] = true
+		if _, err := d.GetCert("test", serial); err != nil {
+			t.Fatalf("accepted serial %s not persisted: %v", serial, err)
+		}
+	}
+	if got := rb.Pending(); got != 0 {
+		t.Fatalf("pending after flush = %d, want 0", got)
+	}
+}
