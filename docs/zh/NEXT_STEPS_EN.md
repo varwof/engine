@@ -63,7 +63,7 @@ Running R6/R9 under `-race` exposed a real `recordbuffer` race: `bufio.Writer` +
 
 ## Optional Optimizations / Candidate Tests
 
-- [ ] `BulkInsertAICExtensions` batch insert (currently AICs written one by one)
+- [x] `BulkInsertAICExtensions` bulk insert (currently AIC written one-by-one) — ✅ Done (2026-12-31): `db.BulkInsertAICExtensions` / `BulkInsertAICExtensionsCtx` use dialect-aware chunked multi-row `INSERT`; `BackfillAICExtensionsFromRefs` uses the bulk path; engine `UpsertAICExtension` and janitor AIC deletes are routed through the ordered `RecordBuffer` batch pipeline (`KindAIC` / `KindAICDelete`, WAL replay preserves insert/delete order) instead of one writer-shard INSERT per certificate. Tests: `TestBulkInsertAICExtensions` (250 rows across SQLite chunks), `TestBulkInsertAICSQLDialects`, `TestBulkInsertAICExtensionsCtxCancelled`, `TestMySQLBulkInsertAICExtensions`, `TestPGBulkInsertAICExtensions`, `TestRecordBufferAICBatching`, `TestRecordBufferAICWALReplay`, `TestUpsertAICExtensionBatchedAndPersisted`.
 - [ ] `GetRevokedCertEntries` conversion pooling (object reuse on the CRL generation path)
 - [ ] Dialect coverage tests for `UpsertSubCA` / `UpsertTrustAnchor` / `UpsertAICExtension`
 - [ ] Deterministic test constructing the `RecordBuffer.Add` vs `IsFull` race under high concurrency
