@@ -56,11 +56,13 @@
 
 ## 🟠 R5 — 单一证书索引锁
 
-**位置：** `engine/cert_index.go` `CertIndex.mu`（单 RWMutex）
+**位置：** `engine/cert_index.go` `CertIndex` / `certIndexShard`
 
-所有插入与吊销抢写锁；每次锁持有进行 5-6 次 map 写入 + 一次 heap push。50K+ TPS 时写锁串行化发证。
+所有插入与吊销都抢唯一的 `CertIndex.mu` 写锁；每次锁持有进行 5-6 次 map 写入 + 一次 heap push。50K+ TPS 时写锁串行化发证。
 
 **修复：** 按 CA（或按 key 哈希）分片索引，每片独立锁。
+
+**状态：✅ 已修复（2026-12-31 复核确认）** — `CertIndex` 现有 16 个独立锁分片（`certIndexShards`），按 `ca_name+serial` 的 FNV-1a 哈希路由。每条记录的主/二级 map 条目和逐出堆都位于所属分片，单点插入/查询/吊销只锁一个分片；跨分片二级查询扫描后合并。全局 `count`/`residentBytes` 预算使用原子计数。测试：`TestCertIndexShardedLayout`、`TestCertIndexShardedConcurrentPuts`；`-race` CI 覆盖并发索引访问。
 
 ## 🟠 R6 — 全量结果物化 + 无上限排序
 
@@ -74,13 +76,13 @@
 
 ## 🟠 R7 — 规模化后启动重建慢
 
-**位置：** `engine/load.go`（分页 1000/步，逐条 put + 每次 heap push O(log n)）
+**位置：** `engine/load.go`（分页 1000/步，页内并行写索引，批量重建吊销窗口）
 
-加载 100 万证书 = 1000 次分页查询 + 100 万次 heap push + 索引构建。启动可达数十秒，期间引擎报告 `Loading()`。
+加载 100 万证书 = 1000 次分页查询 + 100 万次索引插入。此前启动逐页逐条串行处理，且吊销记录逐条插入有序切片。
 
-**修复：** 并行加载（按 CA 分片）+ 进度指标 + 可选延迟建索引。
+**修复：** 并行加载 + 进度指标 + 可选延迟建索引。
 
----
+**状态：✅ 已修复（2026-12-31）** — 启动仍分页 1000 行以限制峰值内存；证书索引改为页内并行写入（`loadWorkers=4`，页大小 >=256），吊销记录收集后一次 `RevokedSet.putAll` 排序合并（避免逐条有序切片插入的 O(n²)），每 10 万证书输出进度日志（`engine: rebuild progress`），完成时输出总耗时（`engine: full rebuild complete`）。重建完成前 `Loading()` 保持 true。测试：`TestEngineRebuildPaginated`（1100 行，含吊销元数据）、`TestEngineRebuildAICPagination`、`TestCertIndexShardedConcurrentPuts`；`-race` CI。百万行以上的延迟二级索引仍为可选后续优化。
 
 ## 🟡 R8 — 内存驻留无字节预算
 
@@ -138,7 +140,7 @@ Token 管理写路径全部经 serve 包装方法（engine 优先、DB 回退；
 
 修复顺序（2026-08-27）：`R11` 无修复项 —— 为**接受的权衡**，方向与 `R2` 无
 WAL 取舍一致（内存即真相 + OOB 退化为 DB 往返/重启收敛），已在
-`docs/REQUIREMENTS.md` 与 serve 侧包装方法注释中记录。
+`docs/REQUIREMENTS.md` 与 serve 侧包装方法注释中记录。2026-12-31 复核：创建/删除/改密/绑定操作证书/Token 写路径均走写穿包装，engine 优先/DB 回退读路径符合设计；残留的 OOB 删除仍需重启或走包装路径；无需代码改动。测试：`TestEngineLoginTokenMemoryAuthoritative`、`TestEngineOutOfBandUserFallback`、`TestEngineUpdateUserPasswordInvalidatesTokens`、`TestEngineUserWriteThroughAPI`（serve，race 通过）+ `TestUserTokenLoadAndAuthLookups`、`TestTokenIndexExpiryAndEnabled`、`TestUserIndexMutations`、`TestTokenIndexLoadPutDelete`（engine）。
 
 ## 🔴 R12 — 写管线在后端半开连接下永久阻塞（2026-08-27）
 

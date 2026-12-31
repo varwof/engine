@@ -54,13 +54,15 @@ A single RecordBuffer (single drain goroutine + single flush mutex) + a single w
 
 **Status: ✅ Fixed (2026-08-20)** — Backend writers changed to a sharded pool (`EngineOptions.WriteWorkers`, default 4). Operations are routed via `writerShardForKey` (FNV-1a hash): same-key operations (nonce Store→Consume, certificate issue→revoke, sub-CA re-insert) stay ordered within a single goroutine; different keys run in parallel. `FlushAll` sets a barrier across all shards. Ordering guarantees of `RevokeCertsBatch`/`FlushAll` preserved (flush INSERTs first; bulk operations are idempotent). Tests: `TestWriterShardForKeyStable`, `TestShardedWriterNonceOrdering`, `TestShardedWriterAllShardsActive`, `TestRevokeCertsBatchOrderingAcrossShards`. Certificate bulk insertion remains on the RecordBuffer batch path (SQLite's single-writer lock makes parallel flushes counterproductive).
 
-## 🟠 R5 — Single certificate index lock
+## 🟠 R5 — Single certificate-index lock
 
-**Location:** `engine/cert_index.go` `CertIndex.mu` (single RWMutex)
+**Location:** `engine/cert_index.go` `CertIndex` / `certIndexShard`
 
-All inserts and revocations contend on the write lock; each lock hold performs 5-6 map writes + one heap push. At 50K+ TPS the write lock serializes issuance.
+All inserts and revocations took the single `CertIndex.mu` write lock; each lock hold does 5–6 map writes + a heap push. Under 50K+ TPS the write lock serializes issuance.
 
-**Fix:** Shard the index by CA (or key hash), each shard with its own lock.
+**Fix:** shard the index by CA (or by key hash) with per-shard locks.
+
+**Status: ✅ FIXED (2026-12-31, verified against existing implementation)** — `CertIndex` now has 16 independently locked shards (`certIndexShards`) selected by FNV-1a hash of `ca_name+serial`. Each record's primary/secondary map entries and eviction heap live in its owning shard, so point insert/get/revoke lock one shard only; cross-shard secondary queries scan and merge. Global `count` / `residentBytes` budgets use atomics. Tests: `TestCertIndexShardedLayout`, `TestCertIndexShardedConcurrentPuts`; `-race` CI covers concurrent index access.
 
 ## 🟠 R6 — Full result materialization + unbounded sorting
 
@@ -74,13 +76,13 @@ Queries originally returned the entire matching set sorted O(n log n). 100K cert
 
 ## 🟠 R7 — Slow startup rebuild at scale
 
-**Location:** `engine/load.go` (paginated 1000/step, per-record put + heap push O(log n) each)
+**Location:** `engine/load.go` (paginated 1000/step, parallel per-page index ingestion, bulk revoked-window rebuild)
 
-Loading 1M certificates = 1000 paginated queries + 1M heap pushes + index building. Startup can take tens of seconds, during which the engine reports `Loading()`.
+Loading 1M certs = 1000 page queries + 1M index inserts. Startup previously processed each page row-by-row sequentially and inserted revoked records with per-record sorted-slice insertion.
 
-**Fix:** Parallel loading (sharded by CA) + progress metrics + optional deferred index building.
+**Fix:** parallel load + progress metrics + optional deferred indexing.
 
----
+**Status: ✅ FIXED (2026-12-31)** — startup still pages 1000 rows to bound peak memory, now populates the sharded certificate index in parallel (`loadWorkers=4` for pages >=256), collects revoked records and inserts them in one `RevokedSet.putAll` sort/merge pass (avoids O(n²) per-row order-slice insertion), logs progress every 100k certs (`engine: rebuild progress`) and the final duration (`engine: full rebuild complete`). `Loading()` remains true until the rebuild completes. Tests: `TestEngineRebuildPaginated` (1100 rows incl. revoked metadata), `TestEngineRebuildAICPagination`, `TestCertIndexShardedConcurrentPuts`; `-race` CI. Deferred secondary indexing remains an optional future optimization for >1M rows.
 
 ## 🟡 R8 — No byte budget for memory residency
 
@@ -140,10 +142,10 @@ refresh/remove the resident row). Two accepted wedges remain:
    write-through, keeping memory and backend in step; pure-DB deletions require
    a restart or routing the op through the wrapper.
 
-**Status: 🟡 Accepted trade-off (2026-08-27)** — consistent with the R2
+**Status: 🟡 Accepted trade-off (2026-08-27, reviewed 2026-12-31)** — consistent with the R2
 no-WAL stance (memory is authoritative; out-of-band operations degrade to DB
 round-trips / restart convergence). Documented in `docs/REQUIREMENTS.md` and the
-serve wrapper method comments. Tested: `TestEngineLoginTokenMemoryAuthoritative`,
+serve wrapper method comments. Review 2026-12-31: write-through wrappers cover create/delete/password/operator-cert/token paths and engine-first/DB-fallback reads remain as designed; residual OOB-delete requires restart or the wrapper path; no code change. Tested: `TestEngineLoginTokenMemoryAuthoritative`,
 `TestEngineOutOfBandUserFallback`, `TestEngineUpdateUserPasswordInvalidatesTokens`,
 `TestEngineUserWriteThroughAPI` (serve, race-clean) +
 `TestUserTokenLoadAndAuthLookups`, `TestTokenIndexExpiryAndEnabled`,
