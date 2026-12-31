@@ -64,10 +64,10 @@ R6/R9 跑 `-race` 时暴露 `recordbuffer` 真实竞态：`bufio.Writer` + WAL `
 ## 可选优化 / 候选测试
 
 - [x] `BulkInsertAICExtensions` 批量插入（现 AIC 逐条写） —— ✅ 已完成（2026-12-31）：`db.BulkInsertAICExtensions` / `BulkInsertAICExtensionsCtx` 采用按方言分块的多行 `INSERT`；`BackfillAICExtensionsFromRefs` 改走批量路径；engine `UpsertAICExtension` 与 janitor 的 AIC 删除统一走有序 `RecordBuffer` 批处理管线（`KindAIC` / `KindAICDelete`，WAL 重放保持插入/删除顺序），不再为每张证书在 writer shard 执行单条 INSERT。测试：`TestBulkInsertAICExtensions`（250 行跨 SQLite 分块）、`TestBulkInsertAICSQLDialects`、`TestBulkInsertAICExtensionsCtxCancelled`、`TestMySQLBulkInsertAICExtensions`、`TestPGBulkInsertAICExtensions`、`TestRecordBufferAICBatching`、`TestRecordBufferAICWALReplay`、`TestUpsertAICExtensionBatchedAndPersisted`。
-- [ ] `GetRevokedCertEntries` 转换池化（CRL 生成路径的对象复用）
-- [ ] `UpsertSubCA` / `UpsertTrustAnchor` / `UpsertAICExtension` 方言覆盖测试
-- [ ] 高并发下 `RecordBuffer.Add` 与 `IsFull` 竞态的确定性构造测试
-- [ ] `TransferTo` 目标为非空库 / 幂等重入测试
+- [x] `GetRevokedCertEntries` 转换池化（CRL 生成路径的对象复用） —— ✅ 已完成（2026-12-31）：engine `GetRevokedCertEntriesSince` 与 DB `scanRevokedEntries` 改为扫描进连续的值/时间戳底层切片，再返回指向各元素的指针（O(1) 次切片分配，替代每张吊销证书一次堆对象分配）；`TestGetRevokedCertEntriesBatchAllocation` 验证 500 条目批量分配（≤20 allocs/op）。
+- [x] `UpsertSubCA` / `UpsertTrustAnchor` / `UpsertAICExtension` 方言覆盖测试 —— ✅ 已完成（2026-12-31）：`TestMySQLSubCATrustAnchorAICDialect`、`TestPGSubCATrustAnchorAICDialect` 覆盖 MariaDB/PostgreSQL 的插入、更新与读取路径。
+- [x] 高并发下 `RecordBuffer.Add` 与 `IsFull` 竞态的确定性构造测试 —— ✅ 已完成（2026-12-31）：`TestRecordBufferAddAfterIsFullRace` 确定性构造 `IsFull()` 与 `Add()` 之间最后一个槽位被并发填充的窗口，验证拒绝时 pending/后端状态不变；`TestRecordBufferIsFullAddConcurrentNoLoss` 覆盖高并发 IsFull→Add 竞态且已接受记录不丢失。
+- [x] `TransferTo` 目标为非空库 / 幂等重入测试 —— ✅ 已完成（2026-12-31）：`transferTable` 使用 `INSERT OR IGNORE`（按方言适配），保留目标库已有行并使重入幂等；`TestTransferToNonEmptyAndIdempotent` 覆盖冲突/非空/重入，`TestMySQLTransferTo` / `TestPGTransferToReal` 断言方言重入。
 
 ## 环境注意事项（2026-08-24 于 Intel Core Ultra 5 125H 桌面机实测）
 
