@@ -51,14 +51,28 @@ const (
 	// KindDANonce is a DelegationAuthorization nonce (32 bytes) persisted via
 	// BulkStoreDANonces.
 	KindDANonce
+	// KindAIC is an AIC extension row persisted via BulkInsertAICExtensions.
+	KindAIC
+	// KindAICDelete removes an AIC extension row by (ca, serial); routed through
+	// the same buffer as KindAIC so insert/delete order is preserved on flush
+	// and WAL replay.
+	KindAICDelete
 )
 
-// Item is a single buffered write. Exactly one of Cert / Nonce is set
-// depending on Kind.
+// AICKey identifies an AIC extension row by certificate (ca, serial).
+type AICKey struct {
+	CAName       string `json:"ca_name"`
+	SerialNumber string `json:"serial_number"`
+}
+
+// Item is a single buffered write. Exactly one payload field is set depending
+// on Kind.
 type Item struct {
-	Kind  ItemKind
-	Cert  *db.CertRecord
-	Nonce []byte
+	Kind   ItemKind
+	Cert   *db.CertRecord
+	Nonce  []byte
+	AIC    *db.AICExtension
+	AICKey *AICKey
 }
 
 // CertItem wraps a certificate record as a buffer Item.
@@ -66,6 +80,14 @@ func CertItem(rec *db.CertRecord) Item { return Item{Kind: KindCert, Cert: rec} 
 
 // DANonceItem wraps a DA nonce as a buffer Item.
 func DANonceItem(nonce []byte) Item { return Item{Kind: KindDANonce, Nonce: nonce} }
+
+// AICItem wraps an AIC extension as a buffer Item.
+func AICItem(a *db.AICExtension) Item { return Item{Kind: KindAIC, AIC: a} }
+
+// AICDeleteItem wraps an AIC deletion key as a buffer Item.
+func AICDeleteItem(ca, serial string) Item {
+	return Item{Kind: KindAICDelete, AICKey: &AICKey{CAName: ca, SerialNumber: serial}}
+}
 
 // RecordBuffer batches certificate records and flushes them to the DB once the
 // threshold count or maxLatency is reached. Includes a WAL write-ahead log
@@ -196,9 +218,11 @@ func NewRecordBuffer(getDB func() *db.DB, threshold int, maxPending int32, maxLa
 // walLine is the tagged JSON envelope written to the WAL. Legacy lines
 // (raw CertRecord JSON without a "kind" field) are still accepted.
 type walLine struct {
-	Kind  string         `json:"kind"`
-	Cert  *db.CertRecord `json:"cert,omitempty"`
-	Nonce []byte         `json:"nonce,omitempty"`
+	Kind   string           `json:"kind"`
+	Cert   *db.CertRecord   `json:"cert,omitempty"`
+	Nonce  []byte           `json:"nonce,omitempty"`
+	AIC    *db.AICExtension `json:"aic,omitempty"`
+	AICKey *AICKey          `json:"aic_key,omitempty"`
 }
 
 // parseWALLines parses WAL file contents into a list of items, skipping corrupt lines.
@@ -224,6 +248,18 @@ func parseWALLines(data []byte) []Item {
 		case "cert":
 			if wl.Cert != nil {
 				items = append(items, CertItem(wl.Cert))
+			}
+		case "aic_ext":
+			if wl.AIC != nil && wl.AIC.CAName != "" && wl.AIC.SerialNumber != "" {
+				items = append(items, AICItem(wl.AIC))
+			} else {
+				slog.Warn("record_buffer: skip AIC WAL line without ca/serial")
+			}
+		case "aic_ext_delete":
+			if wl.AICKey != nil && wl.AICKey.CAName != "" && wl.AICKey.SerialNumber != "" {
+				items = append(items, AICDeleteItem(wl.AICKey.CAName, wl.AICKey.SerialNumber))
+			} else {
+				slog.Warn("record_buffer: skip AIC delete WAL line without ca/serial")
 			}
 		default:
 			// Legacy WAL line: raw CertRecord JSON without a kind tag.
@@ -264,12 +300,15 @@ func replayWAL(getDB func() *db.DB, walPath string) error {
 
 	var certs []*db.CertRecord
 	var nonces [][]byte
+	var aics []Item
 	for _, it := range items {
 		switch it.Kind {
 		case KindCert:
 			certs = append(certs, it.Cert)
 		case KindDANonce:
 			nonces = append(nonces, it.Nonce)
+		case KindAIC, KindAICDelete:
+			aics = append(aics, it)
 		}
 	}
 
@@ -283,16 +322,66 @@ func replayWAL(getDB func() *db.DB, walPath string) error {
 			return err
 		}
 	}
+	var nonceCount int
 	if len(nonces) > 0 {
-		n, err := d.BulkStoreDANoncesCtx(ctx, nonces)
+		nonceCount, err = d.BulkStoreDANoncesCtx(ctx, nonces)
 		if err != nil {
 			return err
 		}
-		slog.Info("record_buffer: WAL replayed", "inserted", inserted, "da_nonces", n, "total", len(items))
+	}
+	aicInserted, err := applyAICOps(ctx, d, aics)
+	if err != nil {
+		return err
+	}
+	if len(nonces) > 0 || len(aics) > 0 {
+		slog.Info("record_buffer: WAL replayed", "inserted", inserted, "da_nonces", nonceCount, "aics", aicInserted, "total", len(items))
 		return nil
 	}
 	slog.Info("record_buffer: WAL replayed", "inserted", inserted, "total", len(items))
 	return nil
+}
+
+// applyAICOps persists buffered AIC insert/delete operations in their original
+// order. Consecutive inserts are coalesced into one BulkInsertAICExtensions
+// call (inside the DB layer chunks are dialect-aware); a delete flushes any
+// pending inserts first so the delete orders after older inserts for the same
+// certificate.
+func applyAICOps(ctx context.Context, d *db.DB, items []Item) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	var pending []*db.AICExtension
+	inserted := 0
+	flushInserts := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		n, err := d.BulkInsertAICExtensionsCtx(ctx, pending)
+		inserted += n
+		pending = nil
+		return err
+	}
+	for _, it := range items {
+		switch it.Kind {
+		case KindAIC:
+			if it.AIC != nil {
+				pending = append(pending, it.AIC)
+			}
+		case KindAICDelete:
+			if err := flushInserts(); err != nil {
+				return inserted, err
+			}
+			if it.AICKey != nil {
+				if err := d.DeleteAICExtension(it.AICKey.CAName, it.AICKey.SerialNumber); err != nil {
+					return inserted, err
+				}
+			}
+		}
+	}
+	if err := flushInserts(); err != nil {
+		return inserted, err
+	}
+	return inserted, nil
 }
 
 // openWAL opens the WAL file in truncate mode and acquires an exclusive process
@@ -427,7 +516,13 @@ func (rb *RecordBuffer) add(item Item) bool {
 	// json.Marshal outside the lock (reduces lock hold time)
 	var line []byte
 	if rb.walBuf != nil {
-		line, _ = json.Marshal(walLine{Kind: kindOf(item), Cert: item.Cert, Nonce: item.Nonce})
+		line, _ = json.Marshal(walLine{
+			Kind:   kindOf(item),
+			Cert:   item.Cert,
+			Nonce:  item.Nonce,
+			AIC:    item.AIC,
+			AICKey: item.AICKey,
+		})
 	}
 
 	rb.mu.Lock()
@@ -466,6 +561,10 @@ func kindOf(item Item) string {
 	switch item.Kind {
 	case KindDANonce:
 		return "da_nonce"
+	case KindAIC:
+		return "aic_ext"
+	case KindAICDelete:
+		return "aic_ext_delete"
 	default:
 		return "cert"
 	}
@@ -507,6 +606,40 @@ func (rb *RecordBuffer) AddDANonce(nonce []byte) error {
 	select {
 	case rb.flushCh <- struct{}{}:
 	default:
+	}
+	return nil
+}
+
+// AddAICExtension buffers an AIC extension row into the batch write pipeline
+// for multi-row persistence (BulkInsertAICExtensions on the next flush). It
+// waits for buffer capacity like AddDANonce so a transiently full buffer does
+// not spuriously drop the auxiliary AIC row; returns ErrBackpressure if the
+// drain loop cannot free capacity within fullWaitTimeout.
+func (rb *RecordBuffer) AddAICExtension(a *db.AICExtension) error {
+	if a == nil || a.CAName == "" || a.SerialNumber == "" {
+		return fmt.Errorf("add_aic_extension: ca and serial are required")
+	}
+	if err := rb.waitForCapacity(); err != nil {
+		return err
+	}
+	if !rb.add(AICItem(a)) {
+		return ErrBackpressure
+	}
+	return nil
+}
+
+// AddAICDelete buffers an AIC extension deletion into the same ordered pipeline
+// as AddAICExtension, so a janitor delete cannot overtake an insert still
+// waiting in the buffer. The deletion is applied in item order on flush.
+func (rb *RecordBuffer) AddAICDelete(ca, serial string) error {
+	if ca == "" || serial == "" {
+		return fmt.Errorf("add_aic_delete: ca and serial are required")
+	}
+	if err := rb.waitForCapacity(); err != nil {
+		return err
+	}
+	if !rb.add(AICDeleteItem(ca, serial)) {
+		return ErrBackpressure
 	}
 	return nil
 }
@@ -595,15 +728,19 @@ func (rb *RecordBuffer) flushLocked() error {
 	}
 
 	// Split the snapshot into per-kind groups; each group persists in one
-	// batched statement (certificates + DA nonces).
+	// batched statement (certificates, DA nonces, and ordered AIC insert/delete
+	// operations).
 	var certs []*db.CertRecord
 	var nonces [][]byte
+	var aicItems []Item
 	for _, it := range batch {
 		switch it.Kind {
 		case KindCert:
 			certs = append(certs, it.Cert)
 		case KindDANonce:
 			nonces = append(nonces, it.Nonce)
+		case KindAIC, KindAICDelete:
+			aicItems = append(aicItems, it)
 		}
 	}
 
@@ -619,6 +756,9 @@ func (rb *RecordBuffer) flushLocked() error {
 	}
 	if err == nil && len(nonces) > 0 {
 		_, err = d.BulkStoreDANoncesCtx(ctx, nonces)
+	}
+	if err == nil && len(aicItems) > 0 {
+		_, err = applyAICOps(ctx, d, aicItems)
 	}
 	if err != nil {
 		slog.Warn("record_buffer: bulk write failed", "n", len(batch), "error", err)

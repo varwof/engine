@@ -4,7 +4,9 @@
 package recordbuffer
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -238,5 +240,103 @@ func TestRecordBufferAddDANonceSyncMixedBatch(t *testing.T) {
 		if used, _ := d.IsDANonceUsed(daNonce(t, byte(100+i))); !used {
 			t.Fatalf("nonce %d missing from DB", i)
 		}
+	}
+}
+
+// TestRecordBufferAICBatching verifies AIC extensions use the batch pipeline:
+// inserts coalesce into BulkInsertAICExtensions, deletes share the same ordered
+// pipeline, and the WAL is truncated after FlushAll.
+func TestRecordBufferAICBatching(t *testing.T) {
+	dir := t.TempDir()
+	walPath := filepath.Join(dir, "records.wal")
+	d, err := db.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	rb, err := NewRecordBuffer(func() *db.DB { return d }, 1<<30, 100000, time.Hour, walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Stop()
+
+	const total = 150
+	for i := 0; i < total; i++ {
+		a := &db.AICExtension{
+			CAName: "aic-ca", SerialNumber: fmt.Sprintf("%04X", i),
+			AgentID: fmt.Sprintf("agent-%d", i), PrincipalUID: "uid:1",
+			CapabilitiesJSON: `["query:SELECT"]`, AICJSON: `{"version":1}`,
+		}
+		if err := rb.AddAICExtension(a); err != nil {
+			t.Fatalf("AddAICExtension %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if err := rb.AddAICDelete("aic-ca", fmt.Sprintf("%04X", i)); err != nil {
+			t.Fatalf("AddAICDelete %d: %v", i, err)
+		}
+	}
+	if rb.Pending() != total+10 {
+		t.Fatalf("pending = %d, want %d", rb.Pending(), total+10)
+	}
+	if err := rb.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if got, _ := d.CountAICExtensions("aic-ca"); got != total-10 {
+		t.Fatalf("AIC rows = %d, want %d", got, total-10)
+	}
+	if _, err := d.GetAICExtensionByCert("aic-ca", "0000"); err == nil {
+		t.Fatal("deleted AIC row still present")
+	}
+	if got, err := d.GetAICExtensionByCert("aic-ca", fmt.Sprintf("%04X", total-1)); err != nil || got.AgentID != fmt.Sprintf("agent-%d", total-1) {
+		t.Fatalf("surviving AIC row missing/wrong: %+v err=%v", got, err)
+	}
+	if rb.Pending() != 0 {
+		t.Fatalf("pending after flush = %d", rb.Pending())
+	}
+	fi, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 0 {
+		t.Fatalf("WAL not truncated after flush, size=%d", fi.Size())
+	}
+}
+
+// TestRecordBufferAICWALReplay verifies crash recovery replays AIC insert and
+// delete lines in order: an insert/delete pair in the same WAL leaves no row.
+func TestRecordBufferAICWALReplay(t *testing.T) {
+	dir := t.TempDir()
+	walPath := filepath.Join(dir, "records.wal")
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, wl := range []walLine{
+		{Kind: "aic_ext", AIC: &db.AICExtension{CAName: "ca", SerialNumber: "A1", AgentID: "a1", PrincipalUID: "u", CapabilitiesJSON: "[]", AICJSON: "{}"}},
+		{Kind: "aic_ext", AIC: &db.AICExtension{CAName: "ca", SerialNumber: "A2", AgentID: "a2", PrincipalUID: "u", CapabilitiesJSON: "[]", AICJSON: "{}"}},
+		{Kind: "aic_ext_delete", AICKey: &AICKey{CAName: "ca", SerialNumber: "A1"}},
+	} {
+		if err := enc.Encode(wl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(walPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	rb, err := NewRecordBuffer(func() *db.DB { return d }, 1<<30, 100000, time.Hour, walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Stop()
+	if _, err := d.GetAICExtensionByCert("ca", "A1"); err == nil {
+		t.Fatal("replayed delete did not remove A1")
+	}
+	if got, err := d.GetAICExtensionByCert("ca", "A2"); err != nil || got.AgentID != "a2" {
+		t.Fatalf("replayed insert A2 missing/wrong: %+v err=%v", got, err)
 	}
 }

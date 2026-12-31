@@ -100,9 +100,9 @@ func (e *Engine) reconcileRevocations() {
 
 // pruneAICForEvicted drops AIC extensions whose certificates have left the hot
 // window: from the in-memory AIC index immediately and from the backend
-// aic_extensions table via the write pipeline. The key must match
-// UpsertAICExtension's key (ca/serial) so both land on the same shard and the
-// delete orders after the insert, and after any re-issue of the same serial.
+// aic_extensions table via the same ordered batch pipeline as
+// UpsertAICExtension, so a delete cannot overtake an insert still buffered for
+// the same certificate. The writer-shard path remains as a fallback.
 func (e *Engine) pruneAICForEvicted(keys []certKey) {
 	pruned := uint64(0)
 	for _, k := range keys {
@@ -111,9 +111,13 @@ func (e *Engine) pruneAICForEvicted(keys []certKey) {
 		}
 		pruned++
 		ca, serial := k.ca, k.serial
-		e.enqueue(ca+"/"+serial, func() error {
-			return e.DB().DeleteAICExtension(ca, serial)
-		})
+		if err := e.rb.AddAICDelete(ca, serial); err != nil {
+			e.opts.Logger.Warn("engine: AIC delete buffer add failed; falling back to writer shard",
+				"ca", ca, "serial", serial, "error", err)
+			e.enqueue(ca+"/"+serial, func() error {
+				return e.DB().DeleteAICExtension(ca, serial)
+			})
+		}
 	}
 	if pruned > 0 {
 		e.aicPruned.Add(pruned)

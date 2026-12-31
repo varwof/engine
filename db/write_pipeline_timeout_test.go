@@ -124,3 +124,18 @@ func make32() []byte {
 	}
 	return b
 }
+
+func TestBulkInsertAICExtensionsCtxCancelled(t *testing.T) {
+	d := newTestDB(t)
+	aics := []*AICExtension{makeAICExtension(t, "timeout-ca", "A1", "agent-1")}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n, err := d.BulkInsertAICExtensionsCtx(ctx, aics)
+	if err == nil || n != 0 {
+		t.Fatalf("expected context error with 0 inserted, got n=%d err=%v", n, err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}

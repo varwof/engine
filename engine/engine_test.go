@@ -995,3 +995,33 @@ func TestRevokeCertsBatchConcurrent(t *testing.T) {
 		t.Fatalf("concurrent batch revoked %d, want %d", total, n)
 	}
 }
+
+// TestUpsertAICExtensionBatchedAndPersisted verifies AIC extensions enter the
+// batch write pipeline (BulkInsertAICExtensions on FlushAll) rather than one
+// writer-shard INSERT per row, and survive a full flush intact.
+func TestUpsertAICExtensionBatchedAndPersisted(t *testing.T) {
+	e := newTestEngine(t)
+	const total = 250
+	for i := 0; i < total; i++ {
+		if err := e.UpsertAICExtension(&db.AICExtension{
+			CAName: "issuing", SerialNumber: fmt.Sprintf("%04X", i),
+			AgentID: fmt.Sprintf("agent-%d", i), PrincipalUID: "uid-1",
+			CapabilitiesJSON: `["query:SELECT"]`, AICJSON: `{"version":1}`,
+		}); err != nil {
+			t.Fatalf("UpsertAICExtension %d: %v", i, err)
+		}
+	}
+	if err := e.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if got, err := e.DB().CountAICExtensions("issuing"); err != nil || got != total {
+		t.Fatalf("persisted AIC rows = %d, want %d (err=%v)", got, total, err)
+	}
+	if got := e.aic.Len(); got != total {
+		t.Fatalf("in-memory AIC index = %d, want %d", got, total)
+	}
+	got, err := e.GetAICExtensionByCert("issuing", fmt.Sprintf("%04X", total-1))
+	if err != nil || got.AgentID != fmt.Sprintf("agent-%d", total-1) {
+		t.Fatalf("AIC lookup after batch: %+v err=%v", got, err)
+	}
+}

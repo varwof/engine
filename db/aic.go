@@ -4,6 +4,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,106 @@ func (d *DB) InsertAICExtension(a *AICExtension) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		a.CAName, a.SerialNumber, a.AgentID, a.PrincipalUID, a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON, a.PQCMetadataJSON, now)
 	return err
+}
+
+// aicRowCols is the number of columns per AIC extension row in a bulk INSERT
+// (matches aicColumns).
+const aicRowCols = 9
+
+// BulkInsertAICExtensions bulk-inserts AIC extension rows and returns the
+// number of rows inserted. It mirrors InsertAICExtension's plain INSERT
+// semantics (no implicit deduplication) while amortizing round-trips across
+// multi-row statements.
+func (d *DB) BulkInsertAICExtensions(aics []*AICExtension) (int, error) {
+	return d.BulkInsertAICExtensionsCtx(context.Background(), aics)
+}
+
+// BulkInsertAICExtensionsCtx is the context-aware variant of
+// BulkInsertAICExtensions. The write pipeline passes a bounded context so a
+// hung backend connection surfaces as an error instead of wedging the flush.
+func (d *DB) BulkInsertAICExtensionsCtx(ctx context.Context, aics []*AICExtension) (int, error) {
+	for i, a := range aics {
+		if a == nil {
+			return 0, fmt.Errorf("bulk_insert_aic_extensions: nil entry at %d", i)
+		}
+	}
+	chunkSize := aicChunkSize(d.dialect)
+	if chunkSize <= 0 {
+		chunkSize = maxSQLVars / aicRowCols
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	var total int
+	for len(aics) > 0 {
+		size := chunkSize
+		if size > len(aics) {
+			size = len(aics)
+		}
+		n, err := d.bulkInsertAICChunkCtx(ctx, aics[:size], now)
+		if err != nil {
+			return total + n, err
+		}
+		total += n
+		aics = aics[size:]
+	}
+	return total, nil
+}
+
+// aicChunkSize returns the maximum AIC rows per bulk INSERT statement for a
+// dialect. SQLite is bound by its 999-parameter-per-query limit; PG and MySQL
+// follow the same 500-row chunking used for certificates.
+func aicChunkSize(d Dialect) int {
+	switch d.DriverName() {
+	case "pgx", "mysql":
+		return 500
+	default: // sqlite
+		return maxSQLVars / aicRowCols
+	}
+}
+
+func (d *DB) bulkInsertAICChunkCtx(ctx context.Context, aics []*AICExtension, now string) (int, error) {
+	if len(aics) == 0 {
+		return 0, nil
+	}
+	n := len(aics)
+	args := make([]any, 0, n*aicRowCols)
+	for _, a := range aics {
+		args = append(args,
+			a.CAName, a.SerialNumber, a.AgentID, a.PrincipalUID,
+			a.CapabilitiesJSON, a.DelegationAuthJSON, a.AICJSON,
+			a.PQCMetadataJSON, now,
+		)
+	}
+	query := d.bulkInsertAICSQL(n)
+	res, err := d.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return int(affected), nil
+}
+
+// bulkInsertAICSQL builds the multi-row INSERT statement for n AIC rows.
+func (d *DB) bulkInsertAICSQL(n int) string {
+	if n < 1 {
+		return ""
+	}
+	var query strings.Builder
+	query.Grow(100 + aicRowCols*3*n)
+	query.WriteString("INSERT INTO aic_extensions (" + aicColumns + ") VALUES ")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			query.WriteByte(',')
+		}
+		query.WriteByte('(')
+		for j := 0; j < aicRowCols; j++ {
+			if j > 0 {
+				query.WriteByte(',')
+			}
+			query.WriteString(d.dialect.Placeholder(i*aicRowCols + j))
+		}
+		query.WriteByte(')')
+	}
+	return query.String()
 }
 
 func (d *DB) GetAICExtensionByCert(caName, serial string) (*AICExtension, error) {
@@ -251,13 +352,13 @@ func (d *DB) CountAICExtensions(caName string) (int, error) {
 }
 
 func (d *DB) BackfillAICExtensionsFromRefs(refs []AICBackfillRef) (int, error) {
-	var count int
+	var missing []*AICExtension
 	for _, r := range refs {
 		existing, err := d.GetAICExtensionByCert(r.CAName, r.Serial)
 		if err == nil && existing != nil {
 			continue
 		}
-		a := &AICExtension{
+		missing = append(missing, &AICExtension{
 			CAName:             r.CAName,
 			SerialNumber:       r.Serial,
 			AgentID:            r.AgentID,
@@ -265,13 +366,16 @@ func (d *DB) BackfillAICExtensionsFromRefs(refs []AICBackfillRef) (int, error) {
 			CapabilitiesJSON:   r.CapabilitiesJSON,
 			DelegationAuthJSON: r.DelegationAuthJSON,
 			AICJSON:            r.AICJSON,
-		}
-		if err := d.InsertAICExtension(a); err != nil {
-			return count, fmt.Errorf("insert backfill %s/%s: %w", r.CAName, r.Serial, err)
-		}
-		count++
+		})
 	}
-	return count, nil
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	n, err := d.BulkInsertAICExtensions(missing)
+	if err != nil {
+		return n, fmt.Errorf("insert backfill AIC extensions: %w", err)
+	}
+	return n, nil
 }
 
 type AICBackfillRef struct {

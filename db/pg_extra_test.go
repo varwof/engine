@@ -282,3 +282,51 @@ func TestPGBulkRevokeCertificates(t *testing.T) {
 		t.Fatalf("re-run revoked %d, want 0", n2)
 	}
 }
+
+// TestPGBulkInsertAICExtensions verifies the multi-row AIC extension insert
+// path (pgx $N placeholders) against a real PostgreSQL.
+func TestPGBulkInsertAICExtensions(t *testing.T) {
+	base := pgTestDSN(t)
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	adminDSN := *u
+	adminDSN.Path = "/postgres"
+	targetDSN := *u
+	name := fmt.Sprintf("pki_aic_bulk_t%d", os.Getpid())
+	targetDSN.Path = "/" + name
+
+	admin := openPG(t, adminDSN.String())
+	if _, err := admin.Exec("DROP DATABASE IF EXISTS " + name); err != nil {
+		t.Fatalf("drop test db: %v", err)
+	}
+	if _, err := admin.Exec("CREATE DATABASE " + name); err != nil {
+		t.Fatalf("create test db: %v", err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec("DROP DATABASE IF EXISTS " + name) })
+	d := openPG(t, targetDSN.String())
+
+	const n = 250
+	da := `{"reason":"ROTATION"}`
+	aics := make([]*AICExtension, 0, n)
+	for i := 0; i < n; i++ {
+		aics = append(aics, &AICExtension{
+			CAName: "pg-aic", SerialNumber: fmt.Sprintf("%04X", i),
+			AgentID: fmt.Sprintf("agent-%d", i), PrincipalUID: "uid:pg",
+			CapabilitiesJSON: `["query:SELECT"]`, DelegationAuthJSON: &da,
+			AICJSON: `{"version":1}`,
+		})
+	}
+	inserted, err := d.BulkInsertAICExtensions(aics)
+	if err != nil || inserted != n {
+		t.Fatalf("BulkInsertAICExtensions: inserted=%d err=%v", inserted, err)
+	}
+	if got, err := d.CountAICExtensions("pg-aic"); err != nil || got != n {
+		t.Fatalf("CountAICExtensions = %d err=%v", got, err)
+	}
+	got, err := d.GetAICExtensionByCert("pg-aic", fmt.Sprintf("%04X", n-1))
+	if err != nil || got.AgentID != fmt.Sprintf("agent-%d", n-1) || got.DelegationAuthJSON == nil {
+		t.Fatalf("get round-trip: %+v err=%v", got, err)
+	}
+}

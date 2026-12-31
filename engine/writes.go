@@ -416,10 +416,15 @@ func (e *Engine) UpsertTrustAnchor(rec *db.TrustAnchor) error {
 	return nil
 }
 
-// UpsertAICExtension stores an AIC extension in memory and queues persistence.
-// Keyed by (ca, serial) so an AIC row stays ordered relative to its cert.
+// UpsertAICExtension stores an AIC extension in memory and queues persistence
+// through the batch pipeline (BulkInsertAICExtensions on the next flush), so
+// AIC rows are no longer written one INSERT per certificate. The writer-shard
+// path remains as a fallback if the buffer cannot accept the item.
 func (e *Engine) UpsertAICExtension(a *db.AICExtension) error {
 	e.aic.put(a)
-	e.enqueue(a.CAName+"/"+a.SerialNumber, func() error { return e.DB().InsertAICExtension(a) })
+	if err := e.rb.AddAICExtension(a); err != nil {
+		e.opts.Logger.Warn("engine: AIC extension buffer add failed; falling back to writer shard", "error", err)
+		e.enqueue(a.CAName+"/"+a.SerialNumber, func() error { return e.DB().InsertAICExtension(a) })
+	}
 	return nil
 }

@@ -269,3 +269,31 @@ func TestMySQLBulkRevokeCertificates(t *testing.T) {
 		t.Fatalf("re-run revoked %d, want 0", n2)
 	}
 }
+
+// TestMySQLBulkInsertAICExtensions verifies the multi-row AIC extension insert
+// path against a real MariaDB.
+func TestMySQLBulkInsertAICExtensions(t *testing.T) {
+	d := freshMySQL(t)
+	const n = 250 // spans multiple 500-row/chunk boundary? fits one chunk, still exercises multi-row SQL
+	da := `{"reason":"ROTATION"}`
+	aics := make([]*AICExtension, 0, n)
+	for i := 0; i < n; i++ {
+		aics = append(aics, &AICExtension{
+			CAName: "mysql-aic", SerialNumber: fmt.Sprintf("%04X", i),
+			AgentID: fmt.Sprintf("agent-%d", i), PrincipalUID: "uid:mysql",
+			CapabilitiesJSON: `["query:SELECT"]`, DelegationAuthJSON: &da,
+			AICJSON: `{"version":1}`,
+		})
+	}
+	inserted, err := d.BulkInsertAICExtensions(aics)
+	if err != nil || inserted != n {
+		t.Fatalf("BulkInsertAICExtensions: inserted=%d err=%v", inserted, err)
+	}
+	if got, err := d.CountAICExtensions("mysql-aic"); err != nil || got != n {
+		t.Fatalf("CountAICExtensions = %d err=%v", got, err)
+	}
+	got, err := d.GetAICExtensionByCert("mysql-aic", fmt.Sprintf("%04X", n-1))
+	if err != nil || got.AgentID != fmt.Sprintf("agent-%d", n-1) || got.DelegationAuthJSON == nil {
+		t.Fatalf("get round-trip: %+v err=%v", got, err)
+	}
+}

@@ -197,3 +197,72 @@ func TestBulkInsertCertRecordsRoundTripRevoked(t *testing.T) {
 		t.Fatalf("revoke reason = %v, want 4", got.RevokeReason)
 	}
 }
+
+// TestBulkInsertAICExtensions verifies the bulk AIC extension insert path:
+// multi-row statements span multiple SQLite chunks, values round-trip, and
+// input validation rejects nil entries.
+func TestBulkInsertAICExtensions(t *testing.T) {
+	d := newTestDB(t)
+	const total = 250 // > maxSQLVars/aicRowCols (111), spans 3 chunks
+	aics := make([]*AICExtension, 0, total)
+	for i := 0; i < total; i++ {
+		a := makeAICExtension(t, "bulk-aic", fmt.Sprintf("%04X", i), fmt.Sprintf("agent-%d", i))
+		if i == 7 {
+			a.PQCMetadataJSON = `{"da_signature_algorithm":"ML-DSA-65","pqc_policy":"pqc-required"}`
+		}
+		aics = append(aics, a)
+	}
+	n, err := d.BulkInsertAICExtensions(aics)
+	if err != nil || n != total {
+		t.Fatalf("BulkInsertAICExtensions: n=%d err=%v", n, err)
+	}
+	if got, err := d.CountAICExtensions("bulk-aic"); err != nil || got != total {
+		t.Fatalf("CountAICExtensions = %d, err=%v", got, err)
+	}
+	got, err := d.GetAICExtensionByCert("bulk-aic", fmt.Sprintf("%04X", 7))
+	if err != nil {
+		t.Fatalf("get round-trip: %v", err)
+	}
+	if got.AgentID != "agent-7" || got.PrincipalUID != "varwof:user@example.com:abc" ||
+		got.DelegationAuthJSON == nil || *got.DelegationAuthJSON != `{"reason":"ROTATION"}` ||
+		got.PQCMetadataJSON == "" || got.CreatedAt == "" {
+		t.Fatalf("bulk round-trip mismatch: %+v", got)
+	}
+
+	if n, err := d.BulkInsertAICExtensions(nil); n != 0 || err != nil {
+		t.Fatalf("empty bulk insert: n=%d err=%v", n, err)
+	}
+	if _, err := d.BulkInsertAICExtensions([]*AICExtension{nil}); err == nil {
+		t.Fatal("expected nil-entry error")
+	}
+}
+
+func TestBulkInsertAICSQLDialects(t *testing.T) {
+	const rowColsTotal = aicRowCols
+	for _, tt := range []struct {
+		name string
+		dlg  Dialect
+		want []string
+		not  string
+	}{
+		{"sqlite", SQLiteDialect{}, []string{"INSERT INTO aic_extensions (" + aicColumns + ") VALUES ", strings.Repeat("?,", rowColsTotal-1) + "?"}, "$1"},
+		{"pgx", pgDialect{}, []string{"INSERT INTO aic_extensions (" + aicColumns + ") VALUES ", "($1,", "$18)"}, "?"},
+		{"mysql", mysqlDialect{}, []string{"INSERT INTO aic_extensions (" + aicColumns + ") VALUES ", strings.Repeat("?,", rowColsTotal-1) + "?"}, "$1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &DB{dialect: tt.dlg}
+			got := d.bulkInsertAICSQL(2)
+			for _, w := range tt.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("bulkInsertAICSQL(%s,2)=%q missing %q", tt.name, got, w)
+				}
+			}
+			if strings.Contains(got, tt.not) {
+				t.Errorf("bulkInsertAICSQL(%s,2)=%q should not contain %q", tt.name, got, tt.not)
+			}
+			if tt.name != "pgx" && strings.Count(got, "?") != 2*rowColsTotal {
+				t.Errorf("placeholder count = %d, want %d", strings.Count(got, "?"), 2*rowColsTotal)
+			}
+		})
+	}
+}

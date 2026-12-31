@@ -85,7 +85,7 @@ jobs:
         include:
           - db: postgresql
             tags: postgres
-            run: 'TestPGConnect|TestPGAdvisoryLockReal|TestPGTransferToReal'
+            run: 'TestPGConnect|TestPGAdvisoryLockReal|TestPGTransferToReal|TestPGBulkInsertAICExtensions'
           - db: mariadb
             tags: mysql
             run: 'TestMySQLConnect|TestMySQLCertRoundtrip|TestMySQLBulkInsert|TestMySQLTransferTo'
